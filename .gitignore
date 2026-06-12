@@ -1,0 +1,10 @@
+.DS_Store
+tools/xcodegen/
+.build/
+build/
+DerivedData/
+xcuserdata/
+*.xcodeproj
+.swiftpm/
+/tmp/
+dist/
