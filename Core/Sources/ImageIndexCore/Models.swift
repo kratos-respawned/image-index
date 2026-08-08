@@ -28,6 +28,30 @@ public struct DiscoveredFile: Sendable {
 }
 
 /// The lightweight per-asset record the timeline UI works with.
+/// One asset as the cloud originals mirror sees it.
+public struct AssetSyncCandidate: Sendable, Hashable {
+    public let id: Int64
+    public let relPath: String
+    public let dirPath: String
+    public let fileName: String
+    public let kind: AssetKind
+    public let fileSize: Int64
+    public let fileMtime: Double
+
+    /// Change stamp matching the scanner's own change detection.
+    public var version: String { "\(fileSize)-\(Int(fileMtime))" }
+
+    public init(id: Int64, relPath: String, dirPath: String, fileName: String, kind: AssetKind, fileSize: Int64, fileMtime: Double) {
+        self.id = id
+        self.relPath = relPath
+        self.dirPath = dirPath
+        self.fileName = fileName
+        self.kind = kind
+        self.fileSize = fileSize
+        self.fileMtime = fileMtime
+    }
+}
+
 public struct AssetStub: Identifiable, Hashable, Sendable {
     public let id: Int64
     public let relPath: String

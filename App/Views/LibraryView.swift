@@ -1,8 +1,10 @@
 import SwiftUI
+import AppKit
 import ImageIndexCore
 
 struct LibraryView: View {
     let session: LibrarySession
+    @Environment(AppModel.self) private var model
 
     enum SidebarItem: Hashable {
         case photos
@@ -12,6 +14,12 @@ struct LibraryView: View {
 
     @State private var selection: SidebarItem? = .photos
     @State private var showInspector = false
+    @State private var dropTargeted = false
+
+    private var isCloudSession: Bool {
+        if case .cloud = session.source { return true }
+        return false
+    }
 
     private var groupingBinding: Binding<TimelineGrouping> {
         Binding(
@@ -84,8 +92,25 @@ struct LibraryView: View {
                         .padding(.horizontal, 10)
                         .padding(.bottom, 4)
                 }
-                IndexProgressView(progress: session.progress)
-                    .padding(10)
+                SyncStatusView(progress: session.syncProgress)
+                ImportStatusView(progress: session.importProgress, isCloud: isCloudSession)
+                if case .cloud = session.source {
+                    Label("Cloud library", systemImage: "icloud")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                } else {
+                    if session.isManagedCloudFolder {
+                        Label("Direct cloud folder — synced from this Mac", systemImage: "icloud")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 4)
+                    }
+                    IndexProgressView(progress: session.progress)
+                        .padding(10)
+                }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 230)
         } detail: {
@@ -117,8 +142,17 @@ struct LibraryView: View {
             }
         }
         .searchable(text: $searchModel.query, placement: .toolbar, prompt: "Search photos — try “blue sky”")
-        .navigationTitle(session.root.lastPathComponent)
+        .navigationTitle(session.displayName)
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    model.closeLibrary()
+                } label: {
+                    Label("Home", systemImage: "house")
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .help("Close this library and go back to the Welcome screen")
+            }
             ToolbarItemGroup {
                 Picker("Group by", selection: groupingBinding) {
                     Text("Days").tag(TimelineGrouping.day)
@@ -154,13 +188,37 @@ struct LibraryView: View {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
-                Button {
-                    session.rescan()
-                } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
+                switch session.source {
+                case .local:
+                    Button {
+                        session.rescan()
+                    } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(![.done, .failed, .idle].contains(session.progress.phase))
+
+                    Button {
+                        if let client = model.cloud.client {
+                            session.syncToCloud(client: client)
+                        }
+                    } label: {
+                        Label("Sync to Cloud", systemImage: "icloud.and.arrow.up")
+                    }
+                    .disabled(!model.cloud.isSignedIn || session.isSyncing)
+                    .help(model.cloud.isSignedIn
+                          ? "Upload this library's index and thumbnails to your cloud drive"
+                          : "Sign in (Welcome screen or Settings) to sync this library")
+
+                case .cloud:
+                    Button {
+                        model.refreshCloudLibrary()
+                    } label: {
+                        Label("Refresh from Cloud", systemImage: "arrow.triangle.2.circlepath.icloud")
+                    }
+                    .disabled(model.openingCloudLibrary)
+                    .help("Fetch the latest index snapshot if this library changed")
                 }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(![.done, .failed, .idle].contains(session.progress.phase))
             }
         }
         .overlay {
@@ -168,5 +226,37 @@ struct LibraryView: View {
                 ViewerOverlay(session: session, showInspector: $showInspector)
             }
         }
+        .dropDestination(for: URL.self) { urls, _ in
+            handleDrop(urls)
+        } isTargeted: { targeted in
+            withAnimation(.snappy(duration: 0.15)) {
+                dropTargeted = targeted
+            }
+        }
+        .overlay {
+            if dropTargeted {
+                DropTargetOverlay(session: session)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    /// Finder drops only: copy/move into a local library, upload to the
+    /// drive for a cloud one. ⌥ at drop time turns the local copy into a
+    /// move, matching the overlay's hint.
+    private func handleDrop(_ urls: [URL]) -> Bool {
+        let fileURLs = urls.filter(\.isFileURL)
+        guard !fileURLs.isEmpty, !session.isImporting else { return false }
+        switch session.source {
+        case .local:
+            session.importDropped(fileURLs, move: NSEvent.modifierFlags.contains(.option))
+        case .cloud:
+            guard let client = model.cloud.client, model.cloud.isSignedIn else {
+                model.lastError = "Sign in to your cloud drive (Settings) to upload dropped files."
+                return false
+            }
+            session.uploadDropped(fileURLs, client: client)
+        }
+        return true
     }
 }

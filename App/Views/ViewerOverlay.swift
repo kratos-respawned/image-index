@@ -158,14 +158,23 @@ struct ViewerOverlay: View {
         player = nil
         image = nil
         guard let stub else { return }
-        let url = session.root.appending(path: stub.relPath)
         switch stub.kind {
         case .video:
-            player = AVPlayer(url: url)
+            // Cloud sessions stream off a presigned URL; local plays the file.
+            if let url = await session.viewerVideoURL(for: stub) {
+                player = AVPlayer(url: url)
+            }
         case .photo:
-            image = await Task.detached(priority: .userInitiated) {
-                ImageDecoder.downsampled(at: url, maxPixel: 4096)
-            }.value
+            // Cloud sessions download the original once into the cache;
+            // until (or unless) that succeeds, the 512px thumb fills in.
+            if let url = await session.viewerPhotoURL(for: stub) {
+                image = await Task.detached(priority: .userInitiated) {
+                    ImageDecoder.downsampled(at: url, maxPixel: 4096)
+                }.value
+            }
+            if image == nil {
+                image = await session.thumbs.thumbnail(assetID: stub.id, relPath: stub.relPath, kind: stub.kind)
+            }
         }
     }
 }

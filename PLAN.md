@@ -36,10 +36,49 @@ one-time ML model downloads, and map tiles in the info panel. Everything else wo
   .imageindex/
     index.db          SQLite (WAL): roots, assets, places, embeddings, tags, ocr, faces, clusters, people
     thumbs/ab/<id>.heic   512px thumbnails, sharded by id
+    cloud-sync.json   local-only push ledger (library id, uploaded-thumb versions, remote ids)
 ~/Library/Application Support/ImageIndex/
     models/           downloaded Core ML models (CLIP, face embedder)
     libraries.json    recent libraries + security-scoped bookmarks (app side, not on drive)
+    cloud/<libid>/    materialized cloud libraries: .imageindex/index.db + lazily fetched thumbs
 ```
+
+## Cloud adapter (v0.3 axis — r2-drive-backend)
+
+Two doors on the welcome screen, same browsing machinery behind both:
+**This Mac** (folder picker, everything as before) and **Cloud**
+(better-auth sign-in/sign-up against the `r2-drive-backend` Cloudflare
+Worker, server URL in Settings ⌘,).
+
+- Indexing always happens locally. "Sync to Cloud" pushes, in order:
+  thumbnails, the **original files** (gdrive mode — mirrored to a
+  user-visible drive folder named after the library, each image with a
+  512px JPEG companion at `thumb/<key>` so the web UI shows previews),
+  an `index.db` snapshot (GRDB backup, WAL-safe), and last the merkle
+  manifest. System objects live under
+  `.imageindex/<libraryID>/{manifest.json, index.db, thumbs/ab/<id>.heic}`
+  (dot-prefixed so the backend's hidden-namespace rule keeps them out of
+  web listings — see r2-drive-backend/IMAGEINDEX-BACKEND-PLAN.md).
+- The manifest carries the per-directory merkle fingerprints (same values
+  the rescan diff uses), a root hash, the index.db sha256, and an
+  assetID → remote-object-id map for thumbnails.
+- Browse side: fetch manifest, compare `indexDBHash` with the cached copy,
+  download `index.db` only when it changed, then run every query
+  (timeline/search/people/places) locally against the downloaded index.
+  Thumbnails stream in lazily (one presign per image) and cache on disk;
+  the viewer downloads full-res originals once into the cache on open, and
+  videos stream straight off a presigned URL.
+- Change detection on push is a local ledger (`cloud-sync.json`): thumb
+  size+mtime versions + last uploaded db hash. Lost ledger or a wiped
+  remote heals: name collisions list-delete-retry, and a lib folder with
+  no manifest resets the ledger for a clean full re-upload.
+- Backend contract quirks the client encodes: cookie session only (no
+  bearer plugin), sizes sent in bytes but stored/returned in KB, duplicate
+  names per folder rejected (replace = delete + re-upload), folder names
+  normalized server-side (lowercase, spaces/hyphens → `_`), parents must
+  exist before writes, email verification required before first sign-in.
+- `imageindex-cli cloud signup|sync|libs|pull` drives all of it headlessly
+  (server via `IMAGEINDEX_SERVER`, default `http://localhost:8787`).
 
 Indexing is **resumable**: per-asset status flags (`status_meta`, `status_ml`, `status_face`, `ml_version`) — kill the app mid-index and it continues; bump a model version and only stale rows re-run. Newest photos index first.
 

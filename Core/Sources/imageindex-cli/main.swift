@@ -7,6 +7,14 @@ func usage() -> Never {
            imageindex-cli search <folder> <query…>   semantic search ("blue sky yellow flowers")
            imageindex-cli stats <folder>             print index statistics
            imageindex-cli models                     download/verify the search models
+
+           cloud commands (server via IMAGEINDEX_SERVER, default http://localhost:8787;
+           session cookie is kept by the URL session across invocations of the same process only,
+           so login is combined with the action):
+           imageindex-cli cloud signup <name> <email> <password>
+           imageindex-cli cloud sync <folder> <email> <password>     push index+thumbs to the drive
+           imageindex-cli cloud libs <email> <password>              list remote libraries
+           imageindex-cli cloud pull <libraryID> <dest> <email> <password>  materialize into <dest>
     """)
     exit(64)
 }
@@ -93,6 +101,85 @@ case "stats":
     metadata: pending=\(c.metaPending) done=\(c.metaDone) failed=\(c.metaFailed)
     missing=\(c.missing)
     """)
+
+case "cloud":
+    guard arguments.count >= 3 else { usage() }
+    let server = ProcessInfo.processInfo.environment["IMAGEINDEX_SERVER"] ?? "http://localhost:8787"
+    guard let baseURL = URL(string: server) else {
+        print("error: bad IMAGEINDEX_SERVER url: \(server)")
+        exit(64)
+    }
+    let client = CloudClient(baseURL: baseURL)
+
+    func signIn(_ email: String, _ password: String) async throws {
+        let user = try await client.signIn(email: email, password: password)
+        print("signed in as \(user.email)")
+    }
+
+    switch arguments[2] {
+    case "signup":
+        guard arguments.count == 6 else { usage() }
+        try await client.signUp(name: arguments[3], email: arguments[4], password: arguments[5])
+        print("account created — verify the email sent to \(arguments[4]), then sign in")
+
+    case "sync":
+        guard arguments.count == 6 else { usage() }
+        let (root, db) = try openLibrary(arguments[3])
+        try await signIn(arguments[4], arguments[5])
+        let rootID = try db.ensureRoot(pathHint: root.path)
+        let engine = CloudSyncEngine(
+            client: client, db: db, root: root, rootID: rootID,
+            libraryName: root.lastPathComponent
+        )
+        let progressTask = Task {
+            for await p in await engine.progressUpdates() {
+                let line: String
+                switch p.phase {
+                case .thumbnails: line = "thumbnails \(p.thumbsUploaded)/\(p.thumbsTotal)"
+                case .originals: line = "files \(p.originalsUploaded)/\(p.originalsTotal)"
+                default: line = p.phase.rawValue
+                }
+                print("\r\(line)          ", terminator: "")
+                fflush(stdout)
+            }
+        }
+        try await engine.sync()
+        progressTask.cancel()
+        print("\nsynced")
+
+    case "libs":
+        guard arguments.count == 5 else { usage() }
+        try await signIn(arguments[3], arguments[4])
+        let store = CloudLibraryStore(client: client, cacheRoot: try CloudLibraryStore.defaultCacheRoot())
+        let libraries = try await store.remoteLibraries()
+        guard !libraries.isEmpty else {
+            print("no cloud libraries")
+            break
+        }
+        for library in libraries {
+            let m = library.manifest
+            print("\(m.libraryID)  \(m.name)  assets=\(m.assetCount)  dbHash=\(m.indexDBHash.prefix(12))…  root=\(m.rootHash.prefix(12))…")
+        }
+
+    case "pull":
+        guard arguments.count == 7 else { usage() }
+        try await signIn(arguments[5], arguments[6])
+        let dest = URL(filePath: arguments[4]).standardizedFileURL
+        let store = CloudLibraryStore(client: client, cacheRoot: dest)
+        let libraries = try await store.remoteLibraries()
+        guard let library = libraries.first(where: { $0.manifest.libraryID == arguments[3] }) else {
+            print("error: no library \(arguments[3]) — try `cloud libs`")
+            exit(66)
+        }
+        let dir = try await store.materialize(library) { print($0) }
+        print("materialized at \(dir.path)")
+        let db = try LibraryDatabase.open(at: dir)
+        let c = try db.counts()
+        print("index: total=\(c.total) photos=\(c.photos) videos=\(c.videos)")
+
+    default:
+        usage()
+    }
 
 default:
     usage()

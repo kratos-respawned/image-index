@@ -930,6 +930,43 @@ public final class LibraryDatabase: Sendable {
         }
     }
 
+    // MARK: Cloud sync support
+
+    /// IDs of every asset still on disk (not marked missing) — the set the
+    /// sync engine uploads thumbnails for and retires remote strays against.
+    public func presentAssetIDs() throws -> Set<Int64> {
+        try pool.read { db in
+            Set(try Int64.fetchAll(db, sql: "SELECT id FROM assets WHERE missing_since IS NULL"))
+        }
+    }
+
+    /// Everything the originals mirror needs to know per asset: path parts
+    /// for the remote folder tree and size+mtime as the change stamp.
+    public func assetSyncCandidates() throws -> [AssetSyncCandidate] {
+        try pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, rel_path, dir_path, file_name, kind, file_size, file_mtime
+                FROM assets WHERE missing_since IS NULL
+                """)
+            return rows.map { row in
+                AssetSyncCandidate(
+                    id: row["id"], relPath: row["rel_path"], dirPath: row["dir_path"],
+                    fileName: row["file_name"], kind: AssetKind(rawValue: row["kind"]) ?? .photo,
+                    fileSize: row["file_size"], fileMtime: row["file_mtime"]
+                )
+            }
+        }
+    }
+
+    /// WAL-safe consistent copy of the whole index database, for uploading
+    /// while the indexer may still be writing.
+    public func snapshot(to url: URL) throws {
+        try? FileManager.default.removeItem(at: url)
+        let destination = try DatabaseQueue(path: url.path)
+        try pool.backup(to: destination)
+        try destination.close()
+    }
+
     public func counts() throws -> LibraryCounts {
         try pool.read { db in
             var c = LibraryCounts()

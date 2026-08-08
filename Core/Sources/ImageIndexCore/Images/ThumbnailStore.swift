@@ -9,12 +9,17 @@ public actor ThumbnailStore {
 
     private let root: URL
     private let thumbsDir: URL
+    private let remote: (any RemoteThumbnailSource)?
     private let memory = NSCache<NSNumber, CGImage>()
     private var inFlight: [Int64: Task<CGImage?, Never>] = [:]
 
-    public init(root: URL, thumbsDir: URL) {
+    /// `remote` is the cloud-browse fallback: when neither a cached thumb
+    /// nor the original exists locally, its bytes are fetched once, written
+    /// into the on-disk cache, and decoded like any local thumbnail.
+    public init(root: URL, thumbsDir: URL, remote: (any RemoteThumbnailSource)? = nil) {
         self.root = root
         self.thumbsDir = thumbsDir
+        self.remote = remote
         memory.countLimit = 3000
     }
 
@@ -26,7 +31,7 @@ public actor ThumbnailStore {
             return await task.value
         }
 
-        let (rootURL, thumbsDirURL) = (root, thumbsDir)
+        let (rootURL, thumbsDirURL, remote) = (root, thumbsDir, remote)
         let task = Task.detached(priority: .userInitiated) { () -> CGImage? in
             let diskURL = Self.diskURL(thumbsDir: thumbsDirURL, assetID: assetID)
             if let image = ImageDecoder.downsampled(at: diskURL, maxPixel: Self.maxPixel) {
@@ -40,9 +45,20 @@ public actor ThumbnailStore {
             case .video:
                 image = await VideoThumbnailer.poster(url: original, maxPixel: Self.maxPixel)
             }
-            guard let image else { return nil }
-            try? ImageDecoder.writeHEIC(image, to: diskURL)
-            return image
+            if let image {
+                try? ImageDecoder.writeHEIC(image, to: diskURL)
+                return image
+            }
+            // Cloud-browse session: no original on this machine.
+            if let remote, let data = await remote.thumbnailData(assetID: assetID) {
+                let fm = FileManager.default
+                try? fm.createDirectory(
+                    at: diskURL.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try? data.write(to: diskURL, options: .atomic)
+                return ImageDecoder.downsampled(at: diskURL, maxPixel: Self.maxPixel)
+            }
+            return nil
         }
 
         inFlight[assetID] = task

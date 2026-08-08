@@ -45,8 +45,9 @@ public final class FaceModelStore: Sendable {
             try? fm.removeItem(at: dest)
             try fm.moveItem(at: tmp, to: dest)
         }
+        // Keep inference off the GPU — see the note in ModelStore.swift.
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = .all
+        configuration.computeUnits = .cpuAndNeuralEngine
         return try FaceEncoder(model: MLModel(contentsOf: dest, configuration: configuration))
     }
 }

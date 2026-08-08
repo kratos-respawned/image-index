@@ -9,5 +9,9 @@ struct ImageIndexApp: App {
             RootView()
                 .environment(model)
         }
+        Settings {
+            SettingsView()
+                .environment(model)
+        }
     }
 }
