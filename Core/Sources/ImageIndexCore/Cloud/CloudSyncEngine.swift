@@ -493,6 +493,12 @@ public actor CloudSyncEngine {
         thumbnail: (data: Data, contentType: String)?
     ) async throws -> RemoteFile {
         try await replacing(client: client, name: name, parentPath: parentPath, replacingID: replacingID) {
+            if sizeBytes > multipartThreshold {
+                return try await uploadInParts(
+                    client: client, name: name, contentType: contentType, fileURL: fileURL,
+                    sizeBytes: sizeBytes, parentPath: parentPath, thumbnail: thumbnail
+                )
+            }
             let ticket = try await client.requestUpload(
                 name: name, contentType: contentType, sizeBytes: sizeBytes, parentPath: parentPath,
                 thumbnail: thumbnail.map { (sizeBytes: $0.data.count, contentType: $0.contentType) }
@@ -505,6 +511,81 @@ public actor CloudSyncEngine {
                 key: ticket.key, name: name, contentType: contentType,
                 sizeBytes: sizeBytes, parentPath: parentPath
             )
+        }
+    }
+
+    private static let multipartThreshold = 100 * 1024 * 1024
+    private static let parallelParts = 4
+    private static let partAttempts = 3
+
+    private static func uploadInParts(
+        client: CloudClient,
+        name: String,
+        contentType: String,
+        fileURL: URL,
+        sizeBytes: Int,
+        parentPath: String,
+        thumbnail: (data: Data, contentType: String)?
+    ) async throws -> RemoteFile {
+        let ticket = try await client.startMultipart(
+            name: name, contentType: contentType, sizeBytes: sizeBytes, parentPath: parentPath,
+            thumbnail: thumbnail.map { (sizeBytes: $0.data.count, contentType: $0.contentType) }
+        )
+        do {
+            if let thumbnail, let thumbURL = ticket.thumbnailUrl {
+                try await client.putPresigned(thumbURL, data: thumbnail.data, contentType: thumbnail.contentType)
+            }
+            let parts = try await sendParts(of: fileURL, sizeBytes: sizeBytes, ticket: ticket, client: client)
+            try await client.completeMultipart(key: ticket.key, parts: parts)
+            return try await client.commitFile(
+                key: ticket.key, name: name, contentType: contentType,
+                sizeBytes: sizeBytes, parentPath: parentPath
+            )
+        } catch {
+            // detached so a cancelled sync still frees the parts it left behind
+            await Task.detached { try? await client.cancelUpload(key: ticket.key) }.value
+            throw error
+        }
+    }
+
+    private static func sendParts(
+        of fileURL: URL, sizeBytes: Int, ticket: MultipartTicket, client: CloudClient
+    ) async throws -> [UploadedPart] {
+        var parts: [UploadedPart] = []
+        for firstPart in stride(from: 1, through: ticket.partCount, by: parallelParts) {
+            let partNumbers = Array(firstPart...min(firstPart + parallelParts - 1, ticket.partCount))
+            let urls = try await client.partURLs(key: ticket.key, partNumbers: partNumbers)
+            try await withThrowingTaskGroup(of: UploadedPart.self) { group in
+                for partNumber in partNumbers {
+                    guard let url = urls[partNumber] else {
+                        throw CloudError.invalidResponse("no URL for part \(partNumber)")
+                    }
+                    let start = (partNumber - 1) * ticket.partSize
+                    let length = min(ticket.partSize, sizeBytes - start)
+                    group.addTask {
+                        let etag = try await sendPart(
+                            url: url, fileURL: fileURL, offset: UInt64(start), length: length, client: client
+                        )
+                        return UploadedPart(partNumber: partNumber, etag: etag)
+                    }
+                }
+                for try await part in group { parts.append(part) }
+            }
+        }
+        return parts.sorted { $0.partNumber < $1.partNumber }
+    }
+
+    private static func sendPart(
+        url: String, fileURL: URL, offset: UInt64, length: Int, client: CloudClient
+    ) async throws -> String {
+        var attempt = 1
+        while true {
+            do {
+                return try await client.putPresignedPart(url, fileURL: fileURL, offset: offset, length: length)
+            } catch {
+                if Task.isCancelled || attempt == partAttempts { throw error }
+                attempt += 1
+            }
         }
     }
 

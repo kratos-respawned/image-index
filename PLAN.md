@@ -139,8 +139,8 @@ Deferred within M0: pause/resume button wiring, EXIF-aspect-correct (non-square)
 ### M4 — People + incremental scanning (built 2026-06-12)
 - [x] **Merkle-fingerprint scan** (replaces full re-enumeration *and* the briefly-considered FSEvents design, rejected because the SSD gets written by iPhones/Androids that leave no fseventsd journal): every open walks the tree comparing per-directory fingerprints (direct children names+sizes+mtimes); matching nodes are skipped entirely, mismatched nodes re-upsert + re-check missing, vanished dirs mark their whole subtree missing. Trusts the filesystem, not an OS journal. Manual Rescan button (⌘R)
 - [x] **Content-hash dedup**: size+head+tail hash computed in the metadata pass; renamed/moved/copied files adopt the donor's embedding, tags, OCR, faces, flags, and thumbnail instead of recomputing (verified: rename → EXIF date kept, embedding adopted, old path missing, search still hits)
-- [x] Face detection + landmarks (Vision `VNDetectFaceLandmarksRequest`), eye-line alignment into 160×160 crops, min-size + confidence gating
-- [x] Face identity embedder: facenet-pytorch InceptionResnetV1/VGGFace2 (MIT) converted locally by `tools/convert_face_model.py` (Apple has no public face-ID API; conversion runs on Gaurav's say-so — see Build & run). Pipeline lies dormant until the .mlpackage exists, then activates on next index run
+- [x] Face detection + landmarks (Vision `VNDetectFaceLandmarksRequest`), five-point alignment into 112×112 crops, min-size + confidence gating
+- [x] Face identity embedder: OpenCV Zoo SFace (Apache-2.0) converted locally by `tools/convert_sface_model.py` (Apple has no public face-ID API; conversion runs on Gaurav's say-so — see Build & run). Pipeline lies dormant until the .mlpackage exists, then activates on next index run
 - [x] `faces`/`clusters`/`people` tables (schema v6); greedy quality-first centroid clustering (cos ≥ 0.62), incremental by construction; cover faces auto-picked
 - [x] People sidebar section (clusters ≥3 faces, named first) → person grid with inline naming, photo/face counts, "Merge into…" menu
 - [x] Person names join the shared search labels → "priya beach 2023" works through the existing hybrid ranking
@@ -165,15 +165,15 @@ Deferred within M0: pause/resume button wiring, EXIF-aspect-correct (non-square)
 
 ## Face model (one-time, user-run)
 
-The face embedder is converted locally (downloads the VGGFace2 checkpoint from
-facenet-pytorch's GitHub release and runs it through coremltools):
+The face embedder is stock SFace from the OpenCV Zoo, converted locally:
 
 ```bash
-python3 -m venv /tmp/facevenv && /tmp/facevenv/bin/pip install torch facenet-pytorch coremltools
-/tmp/facevenv/bin/python tools/convert_face_model.py
+python3.9 -m venv /tmp/facevenv
+/tmp/facevenv/bin/pip install torch coremltools onnx onnx2torch onnxruntime
+/tmp/facevenv/bin/python tools/convert_sface_model.py face_recognition_sface_2021dec.onnx
 ```
 
-Writes `facenet_vggface2.mlpackage` into both Application Support model dirs.
+Writes `sface_2021dec.mlpackage` into Application Support.
 The next index run (or ⌘R) picks it up and the People section appears.
 
 ## Build & run

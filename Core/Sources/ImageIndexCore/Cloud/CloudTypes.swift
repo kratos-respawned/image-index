@@ -50,6 +50,20 @@ public struct UploadTicket: Codable, Sendable {
     public var thumbnailUrl: String?
 }
 
+/// Reply from `POST /api/files/multipart`. The server picks the part size;
+/// every part is exactly `partSize` bytes except the last.
+public struct MultipartTicket: Codable, Sendable {
+    public var key: String
+    public var partSize: Int
+    public var partCount: Int
+    public var thumbnailUrl: String?
+}
+
+public struct UploadedPart: Codable, Sendable, Hashable {
+    public var partNumber: Int
+    public var etag: String
+}
+
 public enum CloudError: Error, LocalizedError, Sendable, Equatable {
     case http(status: Int, message: String)
     case notSignedIn

@@ -325,7 +325,7 @@
       <span class="chip">macOS 26</span>
       <span class="chip">GRDB 7 / SQLite + FTS5</span>
       <span class="chip">MobileCLIP</span>
-      <span class="chip">Vision + FaceNet</span>
+      <span class="chip">Vision + SFace</span>
       <span class="chip">GeoNames offline</span>
     </div>
     <p class="hint reveal">scroll or use arrow keys <span class="v">↓</span></p>
@@ -349,7 +349,7 @@
       <div class="card reveal">
         <h3>All ML on the Neural Engine</h3>
         <ul>
-          <li>MobileCLIP, FaceNet and Vision run entirely on-device — no photo, vector or query ever leaves the machine.</li>
+          <li>MobileCLIP, SFace and Vision run entirely on-device — no photo, vector or query ever leaves the machine.</li>
           <li>Search is one Accelerate matrix multiply over vectors held in RAM (slide 6).</li>
         </ul>
       </div>
@@ -424,7 +424,7 @@
       <div>
         <div class="fhead"><span class="ft">People + text in images — who, and what does it say?</span><span class="fw">facePass() + ocrPass()</span></div>
         <p class="fd">Two trailing passes. <strong>Faces:</strong> Vision detects faces and landmarks, aligns each crop by the
-        eye line into 160×160, a FaceNet embedder produces a 512-dim identity vector, and greedy quality-first clustering
+        five face points into 112×112, a SFace embedder produces a 128-dim identity vector, and greedy quality-first clustering
         (cosine ≥ 0.62) groups them into people you can name — incremental by construction, so new photos just join
         existing clusters (live on slide 8). <strong>OCR:</strong> Vision text recognition into its own FTS5 table —
         screenshots become searchable by the text inside them.</p>
@@ -507,7 +507,7 @@
         <span class="arr reveal">→</span>
         <div class="step ml reveal"><span class="k">FaceDetector.detectAndAlign</span><span class="d">VNDetectFaceLandmarks → rotate by eye-line → padded 160×160 crop + quality score</span></div>
         <span class="arr reveal">→</span>
-        <div class="step ml reveal"><span class="k">FaceEncoder.embed</span><span class="d">FaceNet (InceptionResnetV1 / VGGFace2) → 512-d identity vector</span></div>
+        <div class="step ml reveal"><span class="k">FaceEncoder.embed</span><span class="d">SFace → 128-d identity vector</span></div>
         <span class="arr reveal">→</span>
         <div class="step db reveal"><span class="k">storeFaces</span><span class="d">rows into <code>faces</code>; assets marked done / failed</span></div>
         <span class="arr reveal">→</span>
@@ -629,9 +629,9 @@
         </ul>
       </div>
       <div class="card reveal">
-        <h3>FaceModelStore — FaceNet</h3>
+        <h3>FaceModelStore — SFace</h3>
         <ul>
-          <li>Never downloaded: generated locally by <code>tools/convert_face_model.py</code> or shipped in the app bundle for release.</li>
+          <li>Never downloaded: generated locally by <code>tools/convert_sface_model.py</code> or shipped in the app bundle for release.</li>
           <li><code>packageURL</code> checks the local models dir first, then <code>Bundle.main</code>; <code>isAvailable</code> gates People features.</li>
         </ul>
       </div>

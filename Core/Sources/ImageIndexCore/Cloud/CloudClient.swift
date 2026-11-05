@@ -89,6 +89,57 @@ public final class CloudClient: Sendable {
         return try decode(UploadTicket.self, from: data)
     }
 
+    public func startMultipart(
+        name: String, contentType: String, sizeBytes: Int, parentPath: String,
+        thumbnail: (sizeBytes: Int, contentType: String)? = nil
+    ) async throws -> MultipartTicket {
+        struct ThumbSpec: Encodable {
+            let size: Int
+            let contentType: String
+        }
+        struct Body: Encodable {
+            let name, contentType: String
+            let size: Int
+            let parentPath: String
+            let thumbnail: ThumbSpec?
+        }
+        let data = try await send(
+            "POST", "api/files/multipart",
+            body: Body(
+                name: name, contentType: contentType, size: sizeBytes, parentPath: parentPath,
+                thumbnail: thumbnail.map { ThumbSpec(size: $0.sizeBytes, contentType: $0.contentType) }
+            )
+        )
+        return try decode(MultipartTicket.self, from: data)
+    }
+
+    /// Asking for URLs also tells the server the upload is still alive, so
+    /// fetch them just before sending rather than all up front.
+    public func partURLs(key: String, partNumbers: [Int]) async throws -> [Int: String] {
+        struct Body: Encodable { let partNumbers: [Int] }
+        struct PartURL: Decodable {
+            let partNumber: Int
+            let url: String
+        }
+        struct Reply: Decodable { let urls: [PartURL] }
+        let data = try await send(
+            "POST", "api/files/multipart/\(key)/part-urls", body: Body(partNumbers: partNumbers)
+        )
+        let reply = try decode(Reply.self, from: data)
+        return Dictionary(uniqueKeysWithValues: reply.urls.map { ($0.partNumber, $0.url) })
+    }
+
+    /// Joins the parts in R2. The file still needs `commitFile` to appear.
+    public func completeMultipart(key: String, parts: [UploadedPart]) async throws {
+        struct Body: Encodable { let parts: [UploadedPart] }
+        _ = try await send("POST", "api/files/multipart/\(key)/complete", body: Body(parts: parts))
+    }
+
+    /// Frees the quota and any parts already sent for an unfinished upload.
+    public func cancelUpload(key: String) async throws {
+        _ = try await send("DELETE", "api/files/upload-url/\(key)")
+    }
+
     /// Step 3 of an upload: make the object visible after the presigned PUT.
     public func commitFile(
         key: String, name: String, contentType: String, sizeBytes: Int, parentPath: String
@@ -176,6 +227,36 @@ public final class CloudClient: Sendable {
                 message: "storage upload failed: \(String(data: body.prefix(300), encoding: .utf8) ?? "")"
             )
         }
+    }
+
+    /// Sends one slice of a file and returns the ETag R2 gave it. Only one
+    /// part is held in memory, never the whole file.
+    public func putPresignedPart(
+        _ urlString: String, fileURL: URL, offset: UInt64, length: Int
+    ) async throws -> String {
+        guard let url = URL(string: urlString) else {
+            throw CloudError.invalidResponse("bad presigned URL")
+        }
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: offset)
+        guard let part = try handle.read(upToCount: length), part.count == length else {
+            throw CloudError.invalidResponse("file changed while uploading")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        let (body, response) = try await session.upload(for: request, from: part)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw CloudError.http(
+                status: status,
+                message: "storage upload failed: \(String(data: body.prefix(300), encoding: .utf8) ?? "")"
+            )
+        }
+        guard let etag = http.value(forHTTPHeaderField: "ETag") else {
+            throw CloudError.invalidResponse("storage reply has no ETag")
+        }
+        return etag
     }
 
     /// Streaming download to disk (originals); moves into place atomically.

@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import GRDB
 @testable import ImageIndexCore
 
 // MARK: - Tokenizer
@@ -92,6 +93,32 @@ import Foundation
     #expect(LibraryDatabase.ftsQuery(from: "blue sky!") == "\"blue\" OR \"sky\"")
     #expect(LibraryDatabase.ftsQuery(from: "a I") == nil) // single chars dropped
     #expect(LibraryDatabase.ftsQuery(from: "NEAR(\"xy\")") == "\"near\" OR \"xy\"") // operators neutralized
+}
+
+@Test func imagesWithoutTextSkipOCRButOthersStayQueued() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "iiocr-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let db = try LibraryDatabase.open(at: dir)
+    let rootID = try db.ensureRoot(pathHint: dir.path)
+    let gen = try db.beginScan(rootID: rootID)
+    try db.upsertDiscovered(
+        ["beach.jpg", "invoice.jpg"].map {
+            DiscoveredFile(relPath: $0, dirPath: "", fileName: $0, ext: "jpg", kind: .photo, fileSize: 1, mtime: Date())
+        },
+        rootID: rootID, scanGen: gen
+    )
+    try db.finishScan(rootID: rootID, scanGen: gen)
+    let stubs = try db.timelineStubs()
+    let beach = try #require(stubs.first { $0.relPath == "beach.jpg" })
+    let invoice = try #require(stubs.first { $0.relPath == "invoice.jpg" })
+
+    var noText = MLResult(assetID: beach.id)
+    noText.mayHaveText = false
+    try db.applyMLResults([noText, MLResult(assetID: invoice.id)], mlVersion: currentMLVersion)
+
+    #expect(try db.pendingOCRBatch(limit: 10).map(\.id) == [invoice.id])
 }
 
 @Test func tagsAndOCRBecomeSearchable() throws {
@@ -339,4 +366,57 @@ import Foundation
 
     try db.markMLFailed(pending.map(\.id))
     #expect(try db.countPendingML(mlVersion: 1) == 0)
+}
+
+@Test func namesSurviveFaceModelChange() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "iinames-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let db = try LibraryDatabase.open(at: dir)
+    let rootID = try db.ensureRoot(pathHint: dir.path)
+    let gen = try db.beginScan(rootID: rootID)
+    let files = ["one.jpg", "two.jpg", "later.jpg"].map {
+        DiscoveredFile(relPath: $0, dirPath: "", fileName: $0, ext: "jpg", kind: .photo, fileSize: 1, mtime: Date())
+    }
+    try db.upsertDiscovered(files, rootID: rootID, scanGen: gen)
+    try db.finishScan(rootID: rootID, scanGen: gen)
+    let ids = Dictionary(uniqueKeysWithValues: try db.timelineStubs().map { ($0.relPath, $0.id) })
+
+    let left = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2)
+    let right = CGRect(x: 0.6, y: 0.1, width: 0.2, height: 0.2)
+    let shiftedLeft = left.offsetBy(dx: 0.02, dy: 0.02)
+    let embedding = EmbeddingMath.float16Data([Float](repeating: 0, count: 128))
+
+    try db.storeFaces([
+        (ids["one.jpg"]!, shiftedLeft, 0.9, embedding),
+        (ids["one.jpg"]!, right, 0.5, embedding),
+        (ids["two.jpg"]!, shiftedLeft, 0.9, embedding),
+    ], doneAssetIDs: [ids["one.jpg"]!, ids["two.jpg"]!], failedAssetIDs: [])
+    let faces = try db.unassignedFaces(limit: 10)
+    let namedCluster = try db.createCluster(centroid: embedding)
+    let strangerCluster = try db.createCluster(centroid: embedding)
+    try db.assignFaces(faces.map { ($0.id, $0.quality < 0.7 ? strangerCluster : namedCluster) }, centroids: [
+        (namedCluster, embedding, 2), (strangerCluster, embedding, 1),
+    ])
+    try db.refreshClusterCovers()
+
+    try db.pool.write { sql in
+        try sql.execute(literal: "INSERT INTO people (id, name) VALUES (7, 'Gaurav')")
+        for name in ["one.jpg", "two.jpg", "later.jpg"] {
+            try sql.execute(literal: """
+                INSERT INTO named_faces (asset_id, x, y, w, h, person_id)
+                VALUES (\(ids[name]!), \(left.minX), \(left.minY), \(left.width), \(left.height), 7)
+                """)
+        }
+    }
+
+    try db.restoreClusterNames()
+
+    let summaries = try db.clusterSummaries(minFaces: 1)
+    #expect(summaries.first { $0.id == namedCluster }?.personName == "Gaurav")
+    #expect(summaries.first { $0.id == strangerCluster }?.personName == nil)
+    #expect(Set(try db.ftsMatches(in: .tags, query: "gaurav")) == [ids["one.jpg"]!, ids["two.jpg"]!])
+    let waiting = try db.pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM named_faces") }
+    #expect(waiting == 1)
 }

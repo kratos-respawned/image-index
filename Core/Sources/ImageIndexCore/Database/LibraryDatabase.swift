@@ -77,6 +77,10 @@ public final class LibraryDatabase: Sendable {
                                        THEN assets.status_face ELSE 0 END,
                     status_ocr  = CASE WHEN assets.file_size = excluded.file_size AND assets.file_mtime = excluded.file_mtime
                                        THEN assets.status_ocr ELSE 0 END,
+                    status_video = CASE WHEN assets.file_size = excluded.file_size AND assets.file_mtime = excluded.file_mtime
+                                        THEN assets.status_video ELSE 0 END,
+                    status_sound = CASE WHEN assets.file_size = excluded.file_size AND assets.file_mtime = excluded.file_mtime
+                                        THEN assets.status_sound ELSE 0 END,
                     content_hash = CASE WHEN assets.file_size = excluded.file_size AND assets.file_mtime = excluded.file_mtime
                                         THEN assets.content_hash ELSE NULL END,
                     taken_at = CASE WHEN assets.taken_src = 1 THEN assets.taken_at ELSE excluded.taken_at END,
@@ -316,6 +320,35 @@ public final class LibraryDatabase: Sendable {
         }
     }
 
+    /// Gives each new cluster the person most of its faces had before the face
+    /// model changed. Rows wait in `named_faces` until their photo is re-scanned.
+    public func restoreClusterNames() throws {
+        try pool.write { db in
+            let matches = try Row.fetchAll(db, sql: """
+                SELECT f.cluster_id, n.person_id, COUNT(*) AS votes
+                FROM named_faces n
+                JOIN faces f ON f.asset_id = n.asset_id
+                    AND abs((f.x + f.w / 2) - (n.x + n.w / 2)) < n.w / 2
+                    AND abs((f.y + f.h / 2) - (n.y + n.h / 2)) < n.h / 2
+                WHERE f.cluster_id IS NOT NULL
+                GROUP BY f.cluster_id, n.person_id
+                ORDER BY votes DESC
+                """)
+            let name = try db.cachedStatement(sql: "UPDATE clusters SET person_id = ? WHERE id = ? AND person_id IS NULL")
+            for match in matches {
+                try name.execute(arguments: [match["person_id"], match["cluster_id"]])
+            }
+            let clusterIDs = Set(matches.map { $0["cluster_id"] as Int64 })
+            if !clusterIDs.isEmpty {
+                let assetIDs = try Int64.fetchAll(db, sql: """
+                    SELECT DISTINCT asset_id FROM faces WHERE cluster_id IN (\(clusterIDs.map(String.init).joined(separator: ",")))
+                    """)
+                try Self.rebuildSearchLabels(db, assetIDs: assetIDs)
+            }
+            try db.execute(sql: "DELETE FROM named_faces WHERE asset_id NOT IN (SELECT id FROM assets WHERE status_face = 0)")
+        }
+    }
+
     public func clusterSummaries(minFaces: Int = 3, limit: Int = 40) throws -> [ClusterSummary] {
         try pool.read { db in
             let rows = try Row.fetchAll(db, sql: """
@@ -324,7 +357,7 @@ public final class LibraryDatabase: Sendable {
                        (SELECT COUNT(DISTINCT f2.asset_id) FROM faces f2
                          JOIN assets a2 ON a2.id = f2.asset_id AND a2.missing_since IS NULL
                          WHERE f2.cluster_id = c.id) AS photo_count,
-                       f.x, f.y, f.w, f.h, a.id AS cover_asset, a.rel_path AS cover_path
+                       f.x, f.y, f.w, f.h, f.time, a.id AS cover_asset, a.rel_path AS cover_path
                 FROM clusters c
                 LEFT JOIN people p ON p.id = c.person_id
                 JOIN faces f ON f.id = c.cover_face_id
@@ -343,7 +376,8 @@ public final class LibraryDatabase: Sendable {
                     photoCount: row["photo_count"],
                     coverAssetID: row["cover_asset"],
                     coverRelPath: row["cover_path"],
-                    coverRect: CGRect(x: x, y: y, width: w, height: h)
+                    coverRect: CGRect(x: x, y: y, width: w, height: h),
+                    coverTime: row["time"]
                 )
             }
         }
@@ -561,12 +595,16 @@ public final class LibraryDatabase: Sendable {
                 """)
             let deleteTags = try db.cachedStatement(sql: "DELETE FROM tags WHERE asset_id = ?")
             let insertTag = try db.cachedStatement(sql: "INSERT OR REPLACE INTO tags (asset_id, label, confidence) VALUES (?, ?, ?)")
+            let skipOCR = try db.cachedStatement(sql: "UPDATE assets SET status_ocr = 1 WHERE id = ? AND status_ocr = 0")
 
             for result in results {
                 if let clip = result.clip {
                     try insertEmbedding.execute(arguments: [result.assetID, clip])
                 }
                 try updateAsset.execute(arguments: [mlVersion, result.aesthetic, result.isUtility, result.assetID])
+                if !result.mayHaveText {
+                    try skipOCR.execute(arguments: [result.assetID])
+                }
 
                 try deleteTags.execute(arguments: [result.assetID])
                 for tag in result.tags {
@@ -615,6 +653,139 @@ public final class LibraryDatabase: Sendable {
             for id in failedIDs {
                 try markFailed.execute(arguments: [id])
             }
+        }
+    }
+
+    // MARK: Video pass
+
+    private static let pendingVideoFilter = """
+        kind = 1 AND missing_since IS NULL AND status_meta <> 0 AND (
+            (?1 AND (status_video = 0 OR (status_video = 1 AND ml_version < ?3)))
+            OR (?2 AND status_face = 0)
+        )
+        """
+
+    public func countPendingVideos(segments: Bool, faces: Bool, mlVersion: Int) throws -> Int {
+        try pool.read { db in
+            try Int.fetchOne(
+                db, sql: "SELECT COUNT(*) FROM assets WHERE \(Self.pendingVideoFilter)",
+                arguments: [segments, faces, mlVersion]
+            ) ?? 0
+        }
+    }
+
+    public func nextPendingVideo(segments: Bool, faces: Bool, mlVersion: Int) throws -> PendingVideo? {
+        try pool.read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT id, rel_path,
+                       ?1 AND (status_video = 0 OR (status_video = 1 AND ml_version < ?3)) AS needs_segments,
+                       ?2 AND status_face = 0 AS needs_faces
+                FROM assets WHERE \(Self.pendingVideoFilter)
+                ORDER BY taken_at DESC LIMIT 1
+                """, arguments: [segments, faces, mlVersion])
+            return row.map {
+                PendingVideo(id: $0["id"], relPath: $0["rel_path"], needsSegments: $0["needs_segments"], needsFaces: $0["needs_faces"])
+            }
+        }
+    }
+
+    /// One transaction per video: a kill mid-video leaves it pending, never half stored.
+    public func storeVideo(assetID: Int64, segments: [VideoSegment]?, faces: [VideoFaceRow]?, mlVersion: Int) throws {
+        try pool.write { db in
+            if let segments {
+                try db.execute(sql: "DELETE FROM segments WHERE asset_id = ?", arguments: [assetID])
+                for segment in segments {
+                    try db.execute(sql: """
+                        INSERT INTO segments (asset_id, start, end, clip, tags, text) VALUES (?, ?, ?, ?, ?, ?)
+                        """, arguments: [
+                            assetID, segment.start, segment.end, EmbeddingMath.float16Data(segment.vector),
+                            segment.tags.map(\.label).joined(separator: ","), segment.text,
+                        ])
+                }
+
+                try db.execute(sql: "DELETE FROM tags WHERE asset_id = ?", arguments: [assetID])
+                for tag in VideoSegmenter.videoTags(from: segments) {
+                    try db.execute(
+                        sql: "INSERT INTO tags (asset_id, label, confidence) VALUES (?, ?, ?)",
+                        arguments: [assetID, tag.label, tag.confidence]
+                    )
+                }
+
+                try db.execute(sql: "DELETE FROM ocr WHERE asset_id = ?", arguments: [assetID])
+                try db.execute(sql: "DELETE FROM ocr_fts WHERE rowid = ?", arguments: [assetID])
+                let text = segments.compactMap(\.text).joined(separator: " ")
+                if !text.isEmpty {
+                    try db.execute(sql: "INSERT INTO ocr (asset_id, text) VALUES (?, ?)", arguments: [assetID, text])
+                    try db.execute(sql: "INSERT INTO ocr_fts (rowid, text) VALUES (?, ?)", arguments: [assetID, text])
+                }
+                try db.execute(
+                    sql: "UPDATE assets SET status_video = 1, ml_version = ? WHERE id = ?",
+                    arguments: [mlVersion, assetID]
+                )
+                try Self.rebuildSearchLabels(db, assetIDs: [assetID])
+            }
+
+            if let faces {
+                try db.execute(sql: "DELETE FROM faces WHERE asset_id = ?", arguments: [assetID])
+                for face in faces {
+                    try db.execute(sql: """
+                        INSERT INTO faces (asset_id, x, y, w, h, quality, embedding, time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """, arguments: [
+                            assetID, face.rect.origin.x, face.rect.origin.y, face.rect.width, face.rect.height,
+                            face.quality, face.embedding, face.time,
+                        ])
+                }
+                try db.execute(sql: "UPDATE assets SET status_face = 1 WHERE id = ?", arguments: [assetID])
+            }
+        }
+    }
+
+    public func markVideoFailed(_ video: PendingVideo) throws {
+        try pool.write { db in
+            if video.needsSegments {
+                try db.execute(sql: "UPDATE assets SET status_video = 2 WHERE id = ?", arguments: [video.id])
+            }
+            if video.needsFaces {
+                try db.execute(sql: "UPDATE assets SET status_face = 2 WHERE id = ?", arguments: [video.id])
+            }
+        }
+    }
+
+    private static let pendingSoundFilter = "kind = 1 AND missing_since IS NULL AND status_sound = 0"
+
+    public func countPendingSounds() throws -> Int {
+        try pool.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM assets WHERE \(Self.pendingSoundFilter)") ?? 0
+        }
+    }
+
+    public func pendingSoundBatch(limit: Int) throws -> [PendingAsset] {
+        try pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, rel_path FROM assets WHERE \(Self.pendingSoundFilter)
+                ORDER BY taken_at DESC LIMIT ?
+                """, arguments: [limit])
+            return rows.map { PendingAsset(id: $0["id"], relPath: $0["rel_path"], kind: .video) }
+        }
+    }
+
+    /// `labels == nil` means the audio could not be read.
+    public func storeSounds(assetID: Int64, labels: [String]?) throws {
+        try pool.write { db in
+            try db.execute(
+                sql: "UPDATE assets SET status_sound = ?, sounds = ? WHERE id = ?",
+                arguments: [labels == nil ? 2 : 1, labels?.joined(separator: " "), assetID]
+            )
+            try Self.rebuildSearchLabels(db, assetIDs: [assetID])
+        }
+    }
+
+    public func segmentRows(afterID: Int64, limit: Int) throws -> [(id: Int64, assetID: Int64, start: Double, clip: Data)] {
+        try pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, asset_id, start, clip FROM segments WHERE id > ? ORDER BY id LIMIT ?
+                """, arguments: [afterID, limit])
+            return rows.map { (id: $0["id"], assetID: $0["asset_id"], start: $0["start"], clip: $0["clip"]) }
         }
     }
 
@@ -667,7 +838,7 @@ public final class LibraryDatabase: Sendable {
     static func rebuildSearchLabels(_ db: Database, assetIDs: [Int64]) throws {
         guard !assetIDs.isEmpty else { return }
         let fetch = try db.cachedStatement(sql: """
-            SELECT a.file_name,
+            SELECT a.file_name, a.sounds,
                    (SELECT group_concat(label, ' ') FROM tags WHERE asset_id = a.id) AS labels,
                    (SELECT group_concat(DISTINCT pe.name) FROM faces f
                       JOIN clusters c ON c.id = f.cluster_id
@@ -685,7 +856,7 @@ public final class LibraryDatabase: Sendable {
             let nameWords = fileName.replacingOccurrences(of: "[._\\-]", with: " ", options: .regularExpression)
             let labels: String? = row["labels"]
             let personNames: String? = row["person_names"]
-            let parts: [String?] = [labels, nameWords, personNames?.replacingOccurrences(of: ",", with: " "), row["city"], row["admin"], row["country"]]
+            let parts: [String?] = [labels, row["sounds"], nameWords, personNames?.replacingOccurrences(of: ",", with: " "), row["city"], row["admin"], row["country"]]
             try upsert.execute(arguments: [assetID, parts.compactMap { $0 }.joined(separator: " ")])
         }
     }

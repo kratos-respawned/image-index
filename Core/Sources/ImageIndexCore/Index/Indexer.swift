@@ -13,6 +13,8 @@ public actor Indexer {
         case embedding
         case faces
         case ocr
+        case video
+        case sounds
         case done
         case failed
     }
@@ -32,6 +34,10 @@ public actor Indexer {
         public var faceTotal: Int = 0
         public var ocrDone: Int = 0
         public var ocrTotal: Int = 0
+        public var videoDone: Int = 0
+        public var videoTotal: Int = 0
+        public var soundDone: Int = 0
+        public var soundTotal: Int = 0
         public var errorMessage: String?
 
         public init() {}
@@ -47,6 +53,8 @@ public actor Indexer {
     private var embedder: (any ImageEmbedding)?
     private var faceEncoder: FaceEncoder?
     private var running = false
+    private var options = IndexOptions()
+    private var optionsChangedWhileRunning = false
 
     public init(db: LibraryDatabase, root: URL, rootID: Int64) {
         self.db = db
@@ -62,6 +70,11 @@ public actor Indexer {
 
     public func setFaceEncoder(_ encoder: FaceEncoder) {
         self.faceEncoder = encoder
+    }
+
+    public func setOptions(_ options: IndexOptions) {
+        self.options = options
+        optionsChangedWhileRunning = running
     }
 
     // MARK: Progress
@@ -109,8 +122,13 @@ public actor Indexer {
             try await metadataPass()
             try await geocodePass()
             try await embeddingPass()
-            try await facePass()
-            try await ocrPass()
+            repeat {
+                optionsChangedWhileRunning = false
+                if options.findsPeople { try await facePass() }
+                if options.readsText { try await ocrPass() }
+                if options.analyzesVideos { try await videoPass() }
+                if options.recognizesSounds { try await soundPass() }
+            } while optionsChangedWhileRunning
             progress.phase = .done
             publish()
         } catch is CancellationError {
@@ -310,6 +328,7 @@ public actor Indexer {
                         result.tags = item.analysis.tags
                         result.aesthetic = item.analysis.aesthetic
                         result.isUtility = item.analysis.isUtility
+                        result.mayHaveText = item.analysis.mayHaveText
                         return result
                     }
                     try db.applyMLResults(results, mlVersion: embedder.mlVersion)
@@ -471,7 +490,7 @@ public actor Indexer {
     /// Greedy centroid clustering, quality-first: a face joins the nearest
     /// cluster above the similarity threshold or founds a new one. Incremental
     /// by construction — new faces flow into existing clusters.
-    static let clusterThreshold: Float = 0.62
+    static let clusterThreshold: Float = 0.50
 
     private func clusterPass() async throws {
         struct LiveCluster {
@@ -529,12 +548,14 @@ public actor Indexer {
         }
 
         try db.refreshClusterCovers()
+        try db.restoreClusterNames()
     }
 
     // MARK: OCR pass
 
-    /// Trailing pass (needs no downloaded model): fast-level text recognition
-    /// so screenshots and documents become searchable by their contents.
+    /// Trailing pass (needs no downloaded model): text recognition so
+    /// screenshots and documents become searchable by their contents. Images
+    /// the ML pass found no text in are already marked done.
     private func ocrPass() async throws {
         progress.phase = .ocr
         progress.ocrTotal = try db.countPendingOCR()
@@ -581,7 +602,7 @@ public actor Indexer {
                     group.addTask {
                         let fileURL = root.appending(path: item.relPath)
                         // Higher decode resolution than the embed pass: small text matters.
-                        guard let image = ImageDecoder.downsampled(at: fileURL, maxPixel: 1600) else {
+                        guard let image = ImageDecoder.downsampled(at: fileURL, maxPixel: VisionAnalyzer.textDecodeMaxPixel) else {
                             return OCROutcome(asset: item, decoded: false, text: nil)
                         }
                         let text = await VisionAnalyzer.recognizeText(image)
@@ -598,6 +619,141 @@ public actor Indexer {
             results.append(contentsOf: chunkResults)
         }
         return results
+    }
+
+    // MARK: Video pass
+
+    /// Runs last: it is the slowest work. Models that arrive later (a face
+    /// model installed after the first index) only re-read what they need.
+    private func videoPass() async throws {
+        let mlVersion = embedder?.mlVersion ?? currentMLVersion
+        let wantsSegments = embedder != nil
+        let wantsFaces = faceEncoder != nil && options.findsPeople
+        guard wantsSegments || wantsFaces else { return }
+
+        progress.phase = .video
+        progress.videoTotal = try db.countPendingVideos(segments: wantsSegments, faces: wantsFaces, mlVersion: mlVersion)
+        progress.videoDone = 0
+        publish()
+
+        while let video = try db.nextPendingVideo(segments: wantsSegments, faces: wantsFaces, mlVersion: mlVersion) {
+            try Task.checkCancellation()
+            await waitWhilePaused()
+            do {
+                let (segments, faces) = try await analyzeVideo(video)
+                try db.storeVideo(assetID: video.id, segments: segments, faces: faces, mlVersion: mlVersion)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try db.markVideoFailed(video)
+            }
+            progress.videoDone += 1
+            publish()
+        }
+
+        if wantsFaces { try await clusterPass() }
+    }
+
+    private func soundPass() async throws {
+        progress.phase = .sounds
+        progress.soundTotal = try db.countPendingSounds()
+        progress.soundDone = 0
+        publish()
+
+        let rootURL = root
+        while true {
+            let batch = try db.pendingSoundBatch(limit: 16)
+            if batch.isEmpty { break }
+            for video in batch {
+                try Task.checkCancellation()
+                await waitWhilePaused()
+                let fileURL = rootURL.appending(path: video.relPath)
+                let labels = try? await Task.detached(priority: .utility) {
+                    try await VideoSounds.labels(in: fileURL)
+                }.value
+                try db.storeSounds(assetID: video.id, labels: labels)
+                progress.soundDone += 1
+                publish()
+            }
+        }
+    }
+
+    private func analyzeVideo(_ video: PendingVideo) async throws -> (segments: [VideoSegment]?, faces: [VideoFaceRow]?) {
+        let reader = try await VideoFrameReader(url: root.appending(path: video.relPath))
+        var segmenter = VideoSegmenter()
+        var tracks = VideoFaceTracks<DetectedFace>()
+
+        while true {
+            try Task.checkCancellation()
+            await waitWhilePaused()
+
+            let frames = try await Self.readFramesOffActor(reader)
+            if frames.isEmpty { break }
+
+            if video.needsFaces {
+                tracks.add(await Self.faceSightings(in: frames))
+            }
+            if video.needsSegments, let embedder {
+                let vectors = try await Self.embedOffActor(embedder: embedder, images: frames.map(\.image))
+                for (frame, vector) in zip(frames, vectors) {
+                    guard segmenter.startsNewSegment(time: frame.time, vector: vector) else { continue }
+                    let analysis = await VisionAnalyzer.analyze(frame.image)
+                    let text = await VisionAnalyzer.recognizeText(frame.image)
+                    segmenter.describeLastSegment(tags: analysis.tags, text: text)
+                }
+            }
+        }
+
+        var faces: [VideoFaceRow]?
+        if video.needsFaces, let faceEncoder {
+            faces = try await Self.faceRows(from: tracks.tracks, encoder: faceEncoder)
+        }
+        return (video.needsSegments ? segmenter.finish(duration: reader.duration) : nil, faces)
+    }
+
+    private nonisolated static func readFramesOffActor(_ reader: VideoFrameReader) async throws -> [VideoFrame] {
+        try await Task.detached(priority: .utility) {
+            try await reader.nextFrames(8)
+        }.value
+    }
+
+    private nonisolated static func faceSightings(in frames: [VideoFrame]) async -> [VideoFaceTracks<DetectedFace>.Sighting] {
+        await withTaskGroup(of: [VideoFaceTracks<DetectedFace>.Sighting].self) { group in
+            for frame in frames {
+                group.addTask {
+                    FaceDetector.detectAndAlign(in: frame.image).map { face in
+                        .init(rect: face.rect, time: frame.time, score: face.quality, face: face)
+                    }
+                }
+            }
+            var all: [VideoFaceTracks<DetectedFace>.Sighting] = []
+            for await sightings in group {
+                all.append(contentsOf: sightings)
+            }
+            return all.sorted { $0.time < $1.time }
+        }
+    }
+
+    private nonisolated static func faceRows(
+        from tracks: [VideoFaceTracks<DetectedFace>.Track],
+        encoder: FaceEncoder
+    ) async throws -> [VideoFaceRow] {
+        var rows: [VideoFaceRow] = []
+        for track in tracks {
+            guard let best = track.best.first else { continue }
+            let vectors = try await embedFacesOffActor(encoder: encoder, crops: track.best.map(\.face.alignedCrop))
+            guard var mean = vectors.first else { continue }
+            for vector in vectors.dropFirst() {
+                for index in mean.indices { mean[index] += vector[index] }
+            }
+            rows.append(VideoFaceRow(
+                rect: best.rect,
+                quality: best.face.quality,
+                embedding: EmbeddingMath.float16Data(EmbeddingMath.normalized(mean)),
+                time: best.time
+            ))
+        }
+        return rows
     }
 
     /// Batch prediction runs off-actor so progress/pause stay responsive.

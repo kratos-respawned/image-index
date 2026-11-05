@@ -10,6 +10,7 @@ final class SearchModel {
     struct Result: Identifiable {
         let stub: AssetStub
         let score: Float
+        let time: Double?
         var id: Int64 { stub.id }
     }
 
@@ -58,7 +59,7 @@ final class SearchModel {
 
             let stubsByID = Dictionary(uniqueKeysWithValues: stubs.map { ($0.id, $0) })
             self?.results = hits.compactMap { hit in
-                stubsByID[hit.assetID].map { Result(stub: $0, score: hit.score) }
+                stubsByID[hit.assetID].map { Result(stub: $0, score: hit.score, time: hit.time) }
             }
             self?.searching = false
         }

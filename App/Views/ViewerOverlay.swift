@@ -162,7 +162,15 @@ struct ViewerOverlay: View {
         case .video:
             // Cloud sessions stream off a presigned URL; local plays the file.
             if let url = await session.viewerVideoURL(for: stub) {
-                player = AVPlayer(url: url)
+                let opened = AVPlayer(url: url)
+                if let time = session.searchModel.results?.first(where: { $0.id == stub.id })?.time {
+                    await opened.seek(
+                        to: CMTime(seconds: time, preferredTimescale: 600),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    )
+                }
+                player = opened
             }
         case .photo:
             // Cloud sessions download the original once into the cache;
