@@ -2,12 +2,12 @@ import Foundation
 import CoreML
 import CoreGraphics
 
-/// The face-identity embedder (facenet-pytorch InceptionResnetV1/VGGFace2,
-/// MIT) is converted locally by `tools/convert_face_model.py` rather than
-/// downloaded — Apple ships no public face-recognition model. People features
-/// stay dormant until the .mlpackage exists in the models directory.
+/// The face-identity embedder (OpenCV Zoo SFace, Apache-2.0) is converted
+/// locally by `tools/convert_sface_model.py` rather than downloaded — Apple
+/// ships no public face-recognition model. People features stay dormant until
+/// the .mlpackage exists in the models directory.
 public final class FaceModelStore: Sendable {
-    public static let packageName = "facenet_vggface2.mlpackage"
+    public static let packageName = "sface_2021dec.mlpackage"
 
     public let directory: URL
 
@@ -45,14 +45,14 @@ public final class FaceModelStore: Sendable {
             try? fm.removeItem(at: dest)
             try fm.moveItem(at: tmp, to: dest)
         }
+        // Keep inference off the GPU — see the note in ModelStore.swift.
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = .all
+        configuration.computeUnits = .cpuAndNeuralEngine
         return try FaceEncoder(model: MLModel(contentsOf: dest, configuration: configuration))
     }
 }
 
-/// 512-d identity embedding for an aligned 160×160 face crop.
-/// Pixel normalization ((x-127.5)/128) is baked into the model's image input.
+/// 128-d identity embedding for an aligned 112×112 RGB face crop, raw 0..255.
 public final class FaceEncoder: @unchecked Sendable {
     public let inputSide: Int
 

@@ -4,6 +4,7 @@ import Accelerate
 public struct SearchHit: Sendable, Identifiable {
     public let assetID: Int64
     public let score: Float
+    public var time: Double?
     public var id: Int64 { assetID }
 }
 
@@ -38,9 +39,11 @@ public actor SearchEngine {
     private var textEncoder: TextEncoder?
 
     private var ids: [Int64] = []
+    private var segmentStarts: [Double?] = []
     private var matrix: [Float] = []
     private var dimension = 0
     private var lastLoadedID: Int64 = 0
+    private var lastSegmentID: Int64 = 0
 
     public init(db: LibraryDatabase, store: ModelStore) {
         self.db = db
@@ -76,7 +79,7 @@ public actor SearchEngine {
 
         // Keyword lists carry every exact tag/OCR match (a Vision-tagged "cat"
         // belongs in "cat" results even if its semantic score is in the tail).
-        let semantic = try await semanticRanking(parsed.freeText, candidates: candidates, limit: limit)
+        let (semantic, videoTimes) = try await semanticRanking(parsed.freeText, candidates: candidates, limit: limit)
         let tagMatches = filtered(try db.ftsMatches(in: .tags, query: parsed.freeText, limit: limit), by: candidates)
         let ocrMatches = filtered(try db.ftsMatches(in: .ocr, query: parsed.freeText, limit: limit), by: candidates)
 
@@ -88,7 +91,7 @@ public actor SearchEngine {
             ],
             limit: limit
         )
-        let hits = fused.map { SearchHit(assetID: $0.id, score: Float($0.score)) }
+        let hits = fused.map { SearchHit(assetID: $0.id, score: Float($0.score), time: videoTimes[$0.id]) }
         return SearchResponse(hits: hits, parsed: parsed)
     }
 
@@ -98,7 +101,7 @@ public actor SearchEngine {
         guard let best = ranked.first?.score else { return [] }
         let floor = max(Self.scoreFloor, best - Self.relativeWindow)
         return ranked.prefix(limit).filter { $0.score >= floor }
-            .map { SearchHit(assetID: $0.id, score: $0.score) }
+            .map { SearchHit(assetID: $0.id, score: $0.score, time: $0.time) }
     }
 
     public func indexedCount() throws -> Int {
@@ -108,22 +111,30 @@ public actor SearchEngine {
 
     // MARK: Ranked lists
 
-    private func semanticRanking(_ text: String, candidates: Set<Int64>?, limit: Int) async throws -> [Int64] {
+    private func semanticRanking(
+        _ text: String,
+        candidates: Set<Int64>?,
+        limit: Int
+    ) async throws -> (ids: [Int64], videoTimes: [Int64: Double]) {
         if textEncoder == nil {
             textEncoder = try await store.loadTextEncoder()
         }
-        guard let textEncoder else { return [] }
+        guard let textEncoder else { return ([], [:]) }
         let vector = try textEncoder.embed(text)
         var ranked = try vectorScores(vector)
         if let candidates {
             ranked.removeAll { !candidates.contains($0.id) }
         }
-        guard let best = ranked.first?.score else { return [] }
+        let videoTimes = ranked.reduce(into: [Int64: Double]()) { times, item in
+            if let time = item.time { times[item.id] = time }
+        }
+        guard let best = ranked.first?.score else { return ([], videoTimes) }
         let floor = max(Self.scoreFloor, best - Self.relativeWindow)
-        return ranked.prefix(limit).filter { $0.score >= floor }.map(\.id)
+        return (ranked.prefix(limit).filter { $0.score >= floor }.map(\.id), videoTimes)
     }
 
-    private func vectorScores(_ vector: [Float]) throws -> [(id: Int64, score: Float)] {
+    /// A video appears once, at its best segment; lower segments are dropped.
+    private func vectorScores(_ vector: [Float]) throws -> [(id: Int64, score: Float, time: Double?)] {
         try refresh()
         guard !ids.isEmpty, vector.count == dimension else { return [] }
         var scores = [Float](repeating: 0, count: ids.count)
@@ -131,9 +142,11 @@ public actor SearchEngine {
             matrix, 1, vector, 1, &scores, 1,
             vDSP_Length(ids.count), 1, vDSP_Length(dimension)
         )
+        var seen: Set<Int64> = []
         return scores.indices
             .sorted { scores[$0] > scores[$1] }
-            .map { (ids[$0], scores[$0]) }
+            .filter { seen.insert(ids[$0]).inserted }
+            .map { (ids[$0], scores[$0], segmentStarts[$0]) }
     }
 
     private func filtered(_ list: [Int64], by candidates: Set<Int64>?) -> [Int64] {
@@ -198,6 +211,20 @@ public actor SearchEngine {
                 lastLoadedID = row.assetID
                 guard vector.count == dimension else { continue }
                 ids.append(row.assetID)
+                segmentStarts.append(nil)
+                matrix.append(contentsOf: vector)
+            }
+        }
+        while true {
+            let rows = try db.segmentRows(afterID: lastSegmentID, limit: 4096)
+            if rows.isEmpty { break }
+            for row in rows {
+                let vector = EmbeddingMath.floatsFromFloat16Data(row.clip)
+                if dimension == 0 { dimension = vector.count }
+                lastSegmentID = row.id
+                guard vector.count == dimension else { continue }
+                ids.append(row.assetID)
+                segmentStarts.append(row.start)
                 matrix.append(contentsOf: vector)
             }
         }

@@ -131,17 +131,21 @@ public final class ModelStore: Sendable {
         return dest
     }
 
+    // .cpuAndNeuralEngine, not .all: the GPU path routes through
+    // MetalPerformanceShadersGraph, whose SDPA-attention rewrite pass
+    // segfaults on the CLIP transformer (macOS 26/27, FB observed in the
+    // field). The ANE is the intended target anyway; CPU is the fallback.
     public func loadImageEncoder() async throws -> ImageEncoder {
         let url = try await compiledModelURL(package: manifest.imagePackage)
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = .all
+        configuration.computeUnits = .cpuAndNeuralEngine
         return try ImageEncoder(model: MLModel(contentsOf: url, configuration: configuration))
     }
 
     public func loadTextEncoder() async throws -> TextEncoder {
         let url = try await compiledModelURL(package: manifest.textPackage)
         let configuration = MLModelConfiguration()
-        configuration.computeUnits = .all
+        configuration.computeUnits = .cpuAndNeuralEngine
         return try TextEncoder(
             model: MLModel(contentsOf: url, configuration: configuration),
             tokenizer: CLIPTokenizer()

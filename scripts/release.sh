@@ -4,7 +4,7 @@
 #   ./scripts/release.sh [version]            # ad-hoc signed (friends right-click → Open)
 #   SIGN_IDENTITY="Developer ID Application: …" ./scripts/release.sh 0.2.0
 #
-# If the face model exists locally (tools/convert_face_model.py), it is
+# If the face model exists locally (tools/convert_sface_model.py), it is
 # bundled into the app so recipients get the People feature out of the box.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,13 +25,13 @@ xcodebuild -project ImageIndex.xcodeproj -scheme ImageIndex \
 APP="build/release/Build/Products/Release/ImageIndex.app"
 [ -d "$APP" ] || { echo "build failed"; exit 1; }
 
-FACE_MODEL="$HOME/Library/Application Support/ImageIndex/models/facenet_vggface2.mlpackage"
+FACE_MODEL="$HOME/Library/Application Support/ImageIndex/models/sface_2021dec.mlpackage"
 if [ -d "$FACE_MODEL" ]; then
-    rm -rf "$APP/Contents/Resources/facenet_vggface2.mlpackage"
+    rm -rf "$APP/Contents/Resources/sface_2021dec.mlpackage"
     cp -R "$FACE_MODEL" "$APP/Contents/Resources/"
     echo "✓ face model bundled (People works out of the box)"
 else
-    echo "⚠ no face model at $FACE_MODEL — recipients won't get People until they run tools/convert_face_model.py"
+    echo "⚠ no face model at $FACE_MODEL — recipients won't get People until they run tools/convert_sface_model.py"
 fi
 
 # Bundle modified → re-sign (ad-hoc unless SIGN_IDENTITY is set).

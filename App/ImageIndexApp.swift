@@ -9,5 +9,12 @@ struct ImageIndexApp: App {
             RootView()
                 .environment(model)
         }
+        Settings {
+            Form { IndexingSettings() }
+                .formStyle(.grouped)
+                .frame(width: 420)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(model)
+        }
     }
 }

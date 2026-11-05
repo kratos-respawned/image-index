@@ -54,6 +54,10 @@ public actor ThumbnailStore {
         return image
     }
 
+    public func videoFrame(relPath: String, at seconds: Double) async -> CGImage? {
+        await VideoThumbnailer.frame(url: root.appending(path: relPath), at: seconds, maxPixel: VideoFrameReader.maxPixel)
+    }
+
     public nonisolated static func diskURL(thumbsDir: URL, assetID: Int64) -> URL {
         let shard = String(format: "%02x", assetID % 256)
         return thumbsDir.appending(path: shard).appending(path: "\(assetID).heic")

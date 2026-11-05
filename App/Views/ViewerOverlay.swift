@@ -161,7 +161,15 @@ struct ViewerOverlay: View {
         let url = session.root.appending(path: stub.relPath)
         switch stub.kind {
         case .video:
-            player = AVPlayer(url: url)
+            let opened = AVPlayer(url: url)
+            if let time = session.searchModel.results?.first(where: { $0.id == stub.id })?.time {
+                await opened.seek(
+                    to: CMTime(seconds: time, preferredTimescale: 600),
+                    toleranceBefore: .zero,
+                    toleranceAfter: .zero
+                )
+            }
+            player = opened
         case .photo:
             image = await Task.detached(priority: .userInitiated) {
                 ImageDecoder.downsampled(at: url, maxPixel: 4096)

@@ -1,0 +1,1043 @@
+<title>ImageIndex — Architecture &amp; Data Flow</title>
+<style>
+  :root {
+    --bg: #F5F7F8;
+    --surface: #FFFFFF;
+    --surface-2: #EDF1F3;
+    --ink: #212830;
+    --muted: #5C6570;
+    --faint: #8A939E;
+    --line: #DCE2E8;
+    --line-strong: #C3CCD4;
+    --accent: #0E7490;
+    --accent-soft: #E3F1F5;
+    --accent-line: #B5D9E2;
+    --store: #9A6700;
+    --store-soft: #F7EFDD;
+    --store-line: #E3D3AC;
+    --actor: #6D5BB8;
+    --actor-soft: #EDEAF8;
+    --code-bg: #EDF1F3;
+    --shadow: 0 1px 2px rgba(24, 34, 44, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181D; --surface: #1C2229; --surface-2: #232B33;
+      --ink: #E7EBEF; --muted: #9AA4AF; --faint: #6E7883;
+      --line: #2B333C; --line-strong: #3A444F;
+      --accent: #54B8CC; --accent-soft: #16333B; --accent-line: #24505C;
+      --store: #D9A946; --store-soft: #322A18; --store-line: #55482A;
+      --actor: #A899E8; --actor-soft: #292440;
+      --code-bg: #232B33; --shadow: none;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #F5F7F8; --surface: #FFFFFF; --surface-2: #EDF1F3;
+    --ink: #212830; --muted: #5C6570; --faint: #8A939E;
+    --line: #DCE2E8; --line-strong: #C3CCD4;
+    --accent: #0E7490; --accent-soft: #E3F1F5; --accent-line: #B5D9E2;
+    --store: #9A6700; --store-soft: #F7EFDD; --store-line: #E3D3AC;
+    --actor: #6D5BB8; --actor-soft: #EDEAF8;
+    --code-bg: #EDF1F3; --shadow: 0 1px 2px rgba(24, 34, 44, 0.06);
+  }
+  :root[data-theme="dark"] {
+    --bg: #14181D; --surface: #1C2229; --surface-2: #232B33;
+    --ink: #E7EBEF; --muted: #9AA4AF; --faint: #6E7883;
+    --line: #2B333C; --line-strong: #3A444F;
+    --accent: #54B8CC; --accent-soft: #16333B; --accent-line: #24505C;
+    --store: #D9A946; --store-soft: #322A18; --store-line: #55482A;
+    --actor: #A899E8; --actor-soft: #292440;
+    --code-bg: #232B33; --shadow: none;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-snap-type: y proximity; }
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3 {
+    font-family: "Avenir Next", "Avenir", -apple-system, BlinkMacSystemFont, sans-serif;
+    text-wrap: balance; margin: 0;
+  }
+  h1 { font-size: clamp(38px, 6vw, 60px); font-weight: 600; letter-spacing: -0.015em; line-height: 1.08; }
+  h2 { font-size: clamp(22px, 3vw, 30px); font-weight: 600; margin-bottom: 8px; }
+  h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+  p { margin: 0 0 12px; max-width: 74ch; }
+  code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.86em; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+
+  /* ---------- deck ---------- */
+  .slide {
+    min-height: 100vh; min-height: 100svh;
+    scroll-snap-align: start;
+    display: flex; align-items: center;
+    padding: 64px 28px;
+  }
+  .inner { max-width: 1080px; width: 100%; margin: 0 auto; }
+  .kicker {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--accent); margin: 0 0 14px;
+  }
+  .sub { color: var(--muted); margin: 6px 0 26px; }
+  .footnote { color: var(--muted); font-size: 12.5px; margin-top: 14px; max-width: 80ch; }
+
+  .reveal { opacity: 0; transform: translateY(18px); }
+  .slide.active .reveal {
+    opacity: 1; transform: none;
+    transition: opacity 0.6s ease, transform 0.6s cubic-bezier(0.2, 0.7, 0.3, 1);
+    transition-delay: calc(var(--i, 0) * 80ms);
+  }
+  .no-anim .reveal { opacity: 1 !important; transform: none !important; transition: none !important; }
+
+  .dots {
+    position: fixed; right: 16px; top: 50%; transform: translateY(-50%);
+    display: flex; flex-direction: column; gap: 9px; z-index: 20;
+  }
+  .dots button {
+    width: 9px; height: 9px; border-radius: 50%; border: none; padding: 0;
+    background: var(--line-strong); cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+  .dots button.on { background: var(--accent); transform: scale(1.4); }
+  .dots button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .counter {
+    position: fixed; left: 18px; bottom: 14px; z-index: 20;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; color: var(--faint);
+    background: var(--bg); padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line);
+    font-variant-numeric: tabular-nums;
+  }
+  @media (max-width: 900px) { .dots { display: none; } }
+
+  .lede { color: var(--muted); font-size: 17px; max-width: 62ch; margin-top: 18px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+  .chip {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11.5px; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 3px 10px; background: var(--surface);
+  }
+  .hint { margin-top: 48px; color: var(--faint); font-size: 13px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .hint .v { display: inline-block; animation: bob 1.6s ease-in-out infinite; }
+    @keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(5px); } }
+  }
+
+  /* ---------- layered system map ---------- */
+  .layer {
+    border: 1px solid var(--line); border-radius: 10px;
+    background: var(--surface); box-shadow: var(--shadow);
+    padding: 13px 15px 15px;
+  }
+  .layer-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tag {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 4px;
+  }
+  .tag-app { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line-strong); }
+  .tag-core { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .tag-ml { background: var(--actor-soft); color: var(--actor); border: 1px solid var(--actor); }
+  .tag-store { background: var(--store-soft); color: var(--store); border: 1px solid var(--store-line); }
+  .where { color: var(--faint); font-size: 12.5px; }
+  .boxes { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .box { border: 1px solid var(--line); border-radius: 7px; background: var(--bg); padding: 7px 10px; min-width: 0; }
+  .box .t { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 600; display: block; overflow-wrap: break-word; }
+  .box .d { font-size: 11.5px; color: var(--muted); display: block; margin-top: 2px; }
+  .box.hub { border-color: var(--accent-line); background: var(--accent-soft); }
+  .box.hub .t { color: var(--accent); }
+  .box.actor-box { border-color: var(--actor); border-style: dashed; }
+  .actor-mark { color: var(--actor); font-weight: 700; }
+  .conn { display: flex; align-items: center; gap: 10px; padding: 5px 4px 5px 22px; color: var(--faint); font-size: 12px; }
+  .conn::before { content: "↓"; color: var(--line-strong); font-size: 15px; }
+  .conn .mono { color: var(--muted); }
+
+  /* ---------- indexing funnel ---------- */
+  .flayer {
+    display: grid; grid-template-columns: 52px 1fr 230px; gap: 16px; align-items: start;
+    border: 1px solid var(--line); border-radius: 10px;
+    background: var(--surface); box-shadow: var(--shadow);
+    padding: 14px 18px; width: var(--w, 100%);
+  }
+  .flayer.ml { border-color: var(--accent-line); background: var(--accent-soft); }
+  .fnum {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 30px; font-weight: 700; line-height: 1.1;
+    color: var(--line-strong); font-variant-numeric: tabular-nums;
+  }
+  .flayer.ml .fnum { color: var(--accent); opacity: 0.55; }
+  .fhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+  .ft { font-family: "Avenir Next", "Avenir", -apple-system, sans-serif; font-weight: 600; font-size: 16px; }
+  .fw { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11.5px; color: var(--faint); }
+  .fd { font-size: 13px; color: var(--muted); margin: 0; max-width: 62ch; }
+  .fmeta { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10.5px; color: var(--faint); margin-top: 7px; }
+  .fskip { border-left: 2px solid var(--accent-line); padding-left: 10px; font-size: 12px; color: var(--muted); align-self: center; }
+  .fskip .s {
+    display: block; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 2px;
+  }
+  @media (max-width: 760px) {
+    .flayer { grid-template-columns: 36px 1fr; --w: 100% !important; }
+    .fskip { grid-column: 2; border-left-color: var(--line); }
+    .fnum { font-size: 22px; }
+  }
+
+  /* ---------- flow rails ---------- */
+  .rail-scroll { overflow-x: auto; padding-bottom: 6px; }
+  .rail { display: flex; align-items: stretch; min-width: max-content; }
+  .step {
+    border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface); box-shadow: var(--shadow);
+    padding: 10px 12px; width: 176px; flex: none;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .step .k { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; font-weight: 600; overflow-wrap: break-word; }
+  .step .d { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .step .b { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10px; color: var(--faint); margin-top: auto; padding-top: 4px; }
+  .step.ml { border-color: var(--accent-line); background: var(--accent-soft); }
+  .step.ml .k { color: var(--accent); }
+  .step.db { border-color: var(--store-line); background: var(--store-soft); }
+  .step.db .k { color: var(--store); }
+  .arr { flex: none; align-self: center; color: var(--line-strong); font-size: 16px; padding: 0 7px; user-select: none; }
+  .fan { display: flex; flex-direction: column; gap: 6px; flex: none; align-self: center; }
+  .fan .step { width: 200px; }
+
+  /* ---------- matrix multiply ---------- */
+  .mm-scroll { overflow-x: auto; }
+  .mm { min-width: 640px; display: flex; flex-direction: column; gap: 5px; }
+  .mm-row {
+    display: grid; grid-template-columns: 96px 1fr 200px; gap: 14px;
+    align-items: center; padding: 4px 8px; border-radius: 7px;
+    border: 1px solid transparent;
+  }
+  .mm-row.q { margin-bottom: 10px; }
+  .mm-row.q .mm-label { color: var(--accent); font-weight: 600; }
+  .mm-row.hot { border-color: var(--accent-line); background: var(--accent-soft); }
+  .mm-row.hit .mm-label { color: var(--accent); font-weight: 600; }
+  .mm-row.dim { opacity: 0.35; }
+  .mm-row, .mm-row .mm-fill { transition: opacity 0.35s ease, background 0.2s ease, border-color 0.2s ease; }
+  .mm-label {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; color: var(--muted); text-align: right; white-space: nowrap;
+  }
+  .mm-cells { display: grid; grid-template-columns: repeat(12, 1fr); gap: 3px; }
+  .mm-cell { aspect-ratio: 1 / 1; border-radius: 3px; background: var(--surface-2); }
+  .mm-op { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; color: var(--muted); }
+  .mm-score { display: flex; align-items: center; gap: 8px; }
+  .mm-track { flex: 1; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+  .mm-fill { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s ease; }
+  .mm-val {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 11px; color: var(--muted); width: 38px; text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .status {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px; color: var(--accent); min-height: 20px; margin-top: 12px;
+  }
+
+  /* ---------- cluster sim ---------- */
+  .cl-wrap { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); padding: 10px; }
+  #cl-canvas { display: block; width: 100%; height: 420px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+  /* ---------- merkle walk ---------- */
+  .mk-wrap {
+    border: 1px solid var(--line); border-radius: 12px;
+    background: var(--surface); box-shadow: var(--shadow);
+    padding: 14px 16px; overflow-x: auto;
+  }
+  .mk { display: flex; flex-direction: column; gap: 2px; min-width: 560px; }
+  .mk-row {
+    display: flex; align-items: center; gap: 8px;
+    margin-left: calc(var(--in, 0) * 22px);
+    padding: 5px 10px; border-radius: 6px;
+    border: 1px solid transparent; opacity: 0.3; min-height: 30px;
+    transition: opacity 0.3s ease, background 0.25s ease, border-color 0.25s ease;
+  }
+  .mk-row.on { opacity: 1; }
+  .mk-row.checking { background: var(--accent-soft); border-color: var(--accent-line); }
+  .mk-row.match { opacity: 0.6; }
+  .mk-row.dirty { background: var(--store-soft); border-color: var(--store-line); }
+  .mk-row.new { background: var(--accent-soft); border-color: var(--accent-line); }
+  .mk-row .ic { color: var(--faint); width: 13px; flex: none; font-size: 11px; }
+  .mk-row .name { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+  .mk-row .fp { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+  .mk-pill {
+    margin-left: auto; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px; padding: 1px 9px; border-radius: 999px; white-space: nowrap;
+    opacity: 0; transition: opacity 0.25s ease;
+  }
+  .mk-pill.show { opacity: 1; }
+  .p-skip { background: var(--surface-2); color: var(--muted); }
+  .p-desc { background: var(--store-soft); color: var(--store); border: 1px solid var(--store-line); }
+  .p-new { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .p-known { color: var(--faint); }
+
+  /* ---------- cards & tables ---------- */
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); padding: 16px 18px; }
+  .card h3 { margin-bottom: 8px; }
+  .card ul { margin: 0; padding-left: 18px; font-size: 13.5px; color: var(--muted); }
+  .card li { margin: 3px 0; }
+  .card li strong { color: var(--ink); font-weight: 600; }
+
+  .tbl-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+  thead th {
+    border-top: none; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--faint); font-weight: 600; background: var(--surface-2);
+  }
+  td.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  td:first-child { white-space: nowrap; font-weight: 600; color: var(--ink); }
+  td { color: var(--muted); }
+
+  .callout {
+    border: 1px solid var(--store-line); border-left: 3px solid var(--store);
+    background: var(--store-soft); border-radius: 8px;
+    padding: 12px 16px; font-size: 13.5px; margin-top: 16px;
+  }
+  .callout strong { color: var(--store); }
+  .foot { margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--faint); font-size: 12.5px; }
+</style>
+
+<nav class="dots" id="dots" aria-label="Slides"></nav>
+<div class="counter" id="counter">01 / 11</div>
+
+<!-- 1 · TITLE -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">ImageIndex · v0.2 · macOS · on-device</p>
+    <h1 class="reveal">Architecture<br>&amp; Data Flow</h1>
+    <p class="lede reveal">A local photo library with on-device semantic search, people, and places.
+    SwiftUI over a headless <code>ImageIndexCore</code> engine — GRDB/SQLite for the index,
+    MobileCLIP + Vision for understanding, Accelerate for retrieval. The index lives on the drive next to the photos.</p>
+    <div class="meta reveal">
+      <span class="chip">Swift 6</span>
+      <span class="chip">macOS 26</span>
+      <span class="chip">GRDB 7 / SQLite + FTS5</span>
+      <span class="chip">MobileCLIP</span>
+      <span class="chip">Vision + SFace</span>
+      <span class="chip">GeoNames offline</span>
+    </div>
+    <p class="hint reveal">scroll or use arrow keys <span class="v">↓</span></p>
+  </div>
+</section>
+
+<!-- 2 · BIG IDEA -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">02 · The big idea</p>
+    <h2 class="reveal">Everything is local — no cloud</h2>
+    <p class="sub reveal">Three design decisions carry the whole app.</p>
+    <div class="grid2">
+      <div class="card reveal">
+        <h3>The index travels with the drive</h3>
+        <ul>
+          <li><code>.imageindex/</code> (SQLite + thumbnails) lives on the SSD itself, next to the photos.</li>
+          <li>Plug the drive into another Mac and search, people and places are <strong>already there</strong>.</li>
+        </ul>
+      </div>
+      <div class="card reveal">
+        <h3>All ML on the Neural Engine</h3>
+        <ul>
+          <li>MobileCLIP, SFace and Vision run entirely on-device — no photo, vector or query ever leaves the machine.</li>
+          <li>Search is one Accelerate matrix multiply over vectors held in RAM (slide 6).</li>
+        </ul>
+      </div>
+      <div class="card reveal">
+        <h3>Resumable by design</h3>
+        <ul>
+          <li>Every asset carries per-stage flags: <code>status_meta</code>, <code>status_ml</code>, <code>status_face</code>, <code>ml_version</code>.</li>
+          <li>Kill the app mid-index and <strong>nothing is lost</strong>; bump a model version and only the stale stage re-runs.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 3 · INDEXING LEVELS -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">03 · The indexing pipeline</p>
+    <h2 class="reveal">Four levels — cheapest first</h2>
+    <p class="sub reveal">The passes run strictly in order (<code>Indexer.run()</code>, Indexer.swift:102), each over the whole
+    library before the next starts. Cheap and universal first, expensive and optional last — and within every pass,
+    newest photos first, so recent memories become searchable early.</p>
+
+    <div class="flayer reveal" style="--w: 100%">
+      <span class="fnum">1</span>
+      <div>
+        <div class="fhead"><span class="ft">Discover — what exists?</span><span class="fw">discover() · FileScanner + dirs table</span></div>
+        <p class="fd">A Merkle-style verification walk of the directory tree. Every directory gets a fingerprint from its
+        direct children's names + sizes + mtimes; if it matches the stored one, the entire directory is skipped without
+        touching a single file. Vanished directories mark their whole subtree missing. Chosen over FSEvents deliberately —
+        the SSD gets written by iPhones and Androids that leave no macOS event journal, so the scan trusts the filesystem
+        itself, not an OS changelog. Watch it run on the next slide.</p>
+        <p class="fmeta">detached task · dirs(root_id, rel_path) → fingerprint, last_seen_gen</p>
+      </div>
+      <div class="fskip"><span class="s">result</span>reopening a 300k-photo library where nothing changed is nearly free</div>
+    </div>
+    <div class="conn reveal">only changed directories continue</div>
+
+    <div class="flayer reveal" style="--w: 94%">
+      <span class="fnum">2</span>
+      <div>
+        <div class="fhead"><span class="ft">Metadata + Places — when and where?</span><span class="fw">metadataPass() + geocodePass()</span></div>
+        <p class="fd">Header-only ImageIO reads — no pixel decoding — extract EXIF capture date (with timezone offset),
+        GPS, dimensions, camera. A content hash (size + head + tail bytes) powers dedup: a renamed or moved file
+        <em>adopts</em> the original's embedding, tags, OCR, faces and thumbnail instead of recomputing anything.
+        GPS resolves to a city fully offline via a bundled GeoNames extract (170k cities, 5.7&nbsp;MB), photos sharing
+        ~1&nbsp;km place cells; Apple's network geocoder refines names lazily later — rate-limited, cached forever.</p>
+        <p class="fmeta">batch 64 · chunk 8 · geocode batch 256 · adoptDerivedWork via content_hash</p>
+      </div>
+      <div class="fskip"><span class="s">filters out</span>moved &amp; renamed files — derived work is adopted, never recomputed</div>
+    </div>
+    <div class="conn reveal">only genuinely new pixels reach the models</div>
+
+    <div class="flayer ml reveal" style="--w: 88%">
+      <span class="fnum">3</span>
+      <div>
+        <div class="fhead"><span class="ft">Visual understanding — what's in it?</span><span class="fw">embeddingPass() · Indexer.swift:275</span></div>
+        <p class="fd">The expensive one, and the key efficiency trick: <strong>one ~1024px downsampled decode per photo feeds
+        everything</strong> — the 512px HEIC thumbnail for the grid, Vision classification (tags like "beach", "dog" —
+        confidence ≥ 0.25, top 20) plus an aesthetics score, and the MobileCLIP image encoder on the Neural Engine,
+        producing a 512-dim embedding of the photo's meaning, stored as Float16 blobs in SQLite (searched on slide 6).
+        Tags, filename words and place names mirror into FTS5. A model failure marks the row failed and moves on —
+        it can't wedge the loop.</p>
+        <p class="fmeta">batch 32 · chunk 6 · newest-first · ml_version = 2</p>
+      </div>
+      <div class="fskip"><span class="s">the expensive level</span>ANE inference — which is why levels 1–2 exist</div>
+    </div>
+    <div class="conn reveal">searchable the moment each batch lands</div>
+
+    <div class="flayer ml reveal" style="--w: 82%">
+      <span class="fnum">4</span>
+      <div>
+        <div class="fhead"><span class="ft">People + text in images — who, and what does it say?</span><span class="fw">facePass() + ocrPass()</span></div>
+        <p class="fd">Two trailing passes. <strong>Faces:</strong> Vision detects faces and landmarks, aligns each crop by the
+        five face points into 112×112, a SFace embedder produces a 128-dim identity vector, and greedy quality-first clustering
+        (cosine ≥ 0.62) groups them into people you can name — incremental by construction, so new photos just join
+        existing clusters (live on slide 8). <strong>OCR:</strong> Vision text recognition into its own FTS5 table —
+        screenshots become searchable by the text inside them.</p>
+        <p class="fmeta">faces batch 16 · chunk 4 · ocr batch 16 · 1600px decode</p>
+      </div>
+      <div class="fskip"><span class="s">deferred</span>runs last — everything is already browsable by then</div>
+    </div>
+  </div>
+</section>
+
+<!-- 4 · MERKLE WALK -->
+<section class="slide" id="slide-mk">
+  <div class="inner">
+    <p class="kicker reveal">04 · Inside level 1</p>
+    <h2 class="reveal">The Merkle walk, live</h2>
+    <p class="sub reveal"><code>fingerprint(dir)</code> = hash of the direct children's names + sizes + mtimes, stored in the
+    <code>dirs</code> table. Match → the whole subtree is skipped. Mismatch → descend one level and repeat.
+    Only the changed path is ever touched.</p>
+    <div class="mk-wrap reveal">
+      <div class="mk" id="mk"></div>
+    </div>
+    <p class="status" id="mk-status"></p>
+  </div>
+</section>
+
+<!-- 4 · FLOW B -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">05 · Search</p>
+    <h2 class="reveal">Semantic text search</h2>
+    <p class="sub reveal">Hybrid retrieval: three ranked lists fused by reciprocal-rank fusion, with dates and people applied as hard filters first.</p>
+    <div class="rail-scroll">
+      <div class="rail">
+        <div class="step reveal"><span class="k">SearchModel</span><span class="d">debounced <code>schedule()</code> on keystroke</span><span class="b">@MainActor</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step ml reveal"><span class="k">QueryParser.parse</span><span class="d">FoundationModels when available, regex fallback — extracts date range + known person names</span><span class="b">◆ actor</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">Hard filters</span><span class="d">date range ∩ person's assets → candidate ID set; person names never reach CLIP</span><span class="b">SQL pre-filter</span></div>
+        <span class="arr reveal">→</span>
+        <div class="fan reveal">
+          <div class="step ml"><span class="k">CLIP cosine · w 1.0</span><span class="d">TextEncoder → vDSP_mmul over the RAM matrix (next slide); floor 0.18</span></div>
+          <div class="step db"><span class="k">tags + filename FTS5 · w 0.5</span><span class="d">Vision labels keyword match</span></div>
+          <div class="step db"><span class="k">OCR FTS5 · w 0.7</span><span class="d">recognized text keyword match</span></div>
+        </div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">fuse() · RRF</span><span class="d">reciprocal-rank fusion → <code>SearchResponse</code></span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">Results grid</span><span class="d">hits hydrated into <code>AssetStub</code>s</span><span class="b">@MainActor</span></div>
+      </div>
+    </div>
+    <p class="footnote reveal">Date-only or person-only queries skip ranking entirely and browse newest-first.</p>
+  </div>
+</section>
+
+<!-- 5 · MATRIX MULTIPLY -->
+<section class="slide" id="slide-mm">
+  <div class="inner">
+    <p class="kicker reveal">06 · Inside SearchEngine</p>
+    <h2 class="reveal">One matrix multiply scores the whole library</h2>
+    <p class="sub reveal">No vector database. <code>SearchEngine</code> pages every <code>embeddings</code> row (4096 at a time)
+    into a flat <code>[Float]</code> matrix in RAM. Each query is a single Accelerate <code>vDSP_mmul</code>:
+    q̂ (1×512) × Mᵀ (512×N) → cosine scores for all N photos at once. Shown here with 12 of 512 dimensions.</p>
+    <div class="mm-scroll reveal">
+      <div class="mm" id="mm"></div>
+    </div>
+    <p class="status" id="mm-status"></p>
+  </div>
+</section>
+
+<!-- 6 · FLOW C -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">07 · Faces</p>
+    <h2 class="reveal">Faces — detect, align, embed</h2>
+    <p class="sub reveal">Runs inside <code>facePass()</code> only when the face model is present
+    (<code>FaceModelStore.isAvailable</code> gates the People UI; the model is converted locally or shipped in release bundles).</p>
+    <div class="rail-scroll">
+      <div class="rail">
+        <div class="step reveal"><span class="k">Decode 1280px</span><span class="d">per-asset decode in a TaskGroup</span><span class="b">chunk 4</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step ml reveal"><span class="k">FaceDetector.detectAndAlign</span><span class="d">VNDetectFaceLandmarks → rotate by eye-line → padded 160×160 crop + quality score</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step ml reveal"><span class="k">FaceEncoder.embed</span><span class="d">SFace → 128-d identity vector</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step db reveal"><span class="k">storeFaces</span><span class="d">rows into <code>faces</code>; assets marked done / failed</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">clusterPass()</span><span class="d">greedy incremental centroid clustering — next slide</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step db reveal"><span class="k">clusters / people</span><span class="d">assignFaces, refreshClusterCovers; naming + merges via PeopleModel</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 7 · CLUSTERING -->
+<section class="slide" id="slide-cl">
+  <div class="inner">
+    <p class="kicker reveal">08 · Inside clusterPass()</p>
+    <h2 class="reveal">Greedy centroid clustering, live</h2>
+    <p class="sub reveal">Faces arrive quality-first. Each unassigned face is compared against every live cluster centroid:
+    join the best match if <code>dot ≥ 0.62</code> (the centroid updates), otherwise found a new cluster.
+    Named clusters become people.</p>
+    <div class="cl-wrap reveal">
+      <canvas id="cl-canvas"></canvas>
+    </div>
+    <p class="status" id="cl-status"></p>
+    <div class="legend reveal">
+      <span class="chip">dot ≥ 0.62 → join best centroid</span>
+      <span class="chip">below threshold → new cluster</span>
+      <span class="chip">centroid = mean of members</span>
+    </div>
+  </div>
+</section>
+
+<!-- 8 · FLOW D -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">09 · Places</p>
+    <h2 class="reveal">Places — offline first, refined online</h2>
+    <p class="sub reveal">Instant offline names during indexing; a polite online upgrade for the most-photographed cells afterwards.</p>
+    <div class="rail-scroll">
+      <div class="rail">
+        <div class="step reveal"><span class="k">GPS from EXIF</span><span class="d">lat/lon captured in metadataPass</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">OfflineGeocoder</span><span class="d">bundled GeoNames cities1000 (~170k rows), 0.5° buckets, nearest city</span><span class="b">batch 256</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step db reveal"><span class="k">places</span><span class="d">grid_key cells ≈ 1.1&nbsp;km — nearby photos share one place row</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">◆ PlaceRefiner</span><span class="d">CLGeocoder upgrades the busiest cells; throttled 1.3&nbsp;s, ≤ 300 per session, resumable</span></div>
+        <span class="arr reveal">→</span>
+        <div class="step reveal"><span class="k">PlacesModel</span><span class="d">placeSummaries → PlaceGridView</span><span class="b">@MainActor</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 9 · SCHEMA -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">10 · Data model</p>
+    <h2 class="reveal">Schema (migrations v1–v7)</h2>
+    <p class="sub reveal"><code>assets</code> is the hub — every pass reads its pending work from partial indexes over the per-stage status flags.</p>
+    <div class="tbl-scroll reveal">
+      <table>
+        <thead><tr><th>Table</th><th>Key columns</th><th>Role</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">assets</td><td class="mono">rel_path, kind, taken_at, day_key, lat/lon, place_id, content_hash, status_meta / _ml / _ocr / _face, thumb_state</td><td>Central row per photo/video; status flags make every pass resumable</td></tr>
+          <tr><td class="mono">embeddings</td><td class="mono">asset_id PK, clip BLOB</td><td>Float16 CLIP vector; paged into SearchEngine's RAM matrix</td></tr>
+          <tr><td class="mono">tags · tags_fts</td><td class="mono">asset_id, label, confidence</td><td>Vision labels + FTS5 mirror</td></tr>
+          <tr><td class="mono">ocr · ocr_fts</td><td class="mono">asset_id PK, text</td><td>Recognized text + FTS5 mirror</td></tr>
+          <tr><td class="mono">faces</td><td class="mono">asset_id, x/y/w/h, quality, embedding BLOB, cluster_id</td><td>One row per detected face, 512-d identity vector</td></tr>
+          <tr><td class="mono">clusters · people</td><td class="mono">centroid BLOB, size, person_id, cover_face_id · name</td><td>Face clusters, optionally named as people</td></tr>
+          <tr><td class="mono">places</td><td class="mono">grid_key UNIQUE, lat/lon, city, admin, country, source</td><td>Shared place rows per ~1.1&nbsp;km cell; source tracks offline vs refined</td></tr>
+          <tr><td class="mono">dirs</td><td class="mono">(root_id, rel_path) PK, fingerprint, last_seen_gen</td><td>Merkle-style fingerprints — unchanged trees skip rescan</td></tr>
+          <tr><td class="mono">roots</td><td class="mono">path_hint, bookmark BLOB, scan_gen</td><td>Library root + security-scoped bookmark</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- 10 · CONCURRENCY -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">11 · Concurrency</p>
+    <h2 class="reveal">Actors at the edges, task groups in the middle</h2>
+    <p class="sub reveal">&nbsp;</p>
+    <div class="grid2">
+      <div class="card reveal">
+        <h3><span class="actor-mark">◆</span> Isolation</h3>
+        <ul>
+          <li><strong>Indexer, SearchEngine, QueryParser, PlaceRefiner</strong> are actors; all view-models are <code>@MainActor @Observable</code>.</li>
+          <li><strong>LibraryDatabase</strong> is a Sendable class over a GRDB <code>DatabasePool</code> — serialized writes, concurrent reads.</li>
+          <li><strong>Encoders</strong> wrap <code>MLModel</code> as <code>@unchecked Sendable</code>, called off-actor.</li>
+        </ul>
+      </div>
+      <div class="card reveal">
+        <h3>Throughput</h3>
+        <ul>
+          <li>Heavy work runs off-actor via <code>Task.detached(priority: .utility)</code> + <code>withTaskGroup</code>: chunk 6 embedding, 4 faces/OCR, 8 metadata.</li>
+          <li>Progress flows back as an <code>AsyncStream&lt;Indexer.Progress&gt;</code>; LibrarySession debounces UI reloads off it.</li>
+          <li>Two long-lived tasks per session (<code>indexTask</code>, <code>progressTask</code>), cancelled in <code>shutdown()</code>; passes are pause- and cancellation-checked.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 11 · MODELS -->
+<section class="slide">
+  <div class="inner">
+    <p class="kicker reveal">12 · ML models</p>
+    <h2 class="reveal">Model storage &amp; loading</h2>
+    <p class="sub reveal">&nbsp;</p>
+    <div class="grid2">
+      <div class="card reveal">
+        <h3>ModelStore — MobileCLIP</h3>
+        <ul>
+          <li>Downloads sha256-pinned files from <code>models-manifest.json</code> into Application Support; idempotent, resumable per file.</li>
+          <li>Compiles <code>.mlpackage</code> → <code>.mlmodelc</code>, loads <strong>ImageEncoder</strong> / <strong>TextEncoder</strong>.</li>
+          <li>Model-agnostic I/O — S0/S1/S2/B-LT swappable via the manifest. <code>currentMLVersion = 2</code>.</li>
+        </ul>
+      </div>
+      <div class="card reveal">
+        <h3>FaceModelStore — SFace</h3>
+        <ul>
+          <li>Never downloaded: generated locally by <code>tools/convert_sface_model.py</code> or shipped in the app bundle for release.</li>
+          <li><code>packageURL</code> checks the local models dir first, then <code>Bundle.main</code>; <code>isAvailable</code> gates People features.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout reveal">
+      <strong>Working tree right now:</strong> <code>ModelStore.swift</code> and <code>FaceModel.swift</code> switch Core ML compute units
+      from <code>.all</code> to <code>.cpuAndNeuralEngine</code> for all three encoders — the GPU path (MPSGraph's SDPA-attention rewrite)
+      segfaults on the CLIP transformer on macOS 26/27. ANE is the target; CPU is the fallback.
+    </div>
+    <p class="foot reveal">Generated from the source tree on 2026-07-17 · targets in <span class="mono">project.yml</span> / <span class="mono">Core/Package.swift</span> ·
+    schema in <span class="mono">Core/Sources/ImageIndexCore/Database/Schema.swift</span></p>
+  </div>
+</section>
+
+<script>
+(function () {
+  'use strict';
+  var RM = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (RM) document.documentElement.classList.add('no-anim');
+
+  /* ---------- deck: reveals, dots, counter, keys ---------- */
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  slides.forEach(function (s) {
+    Array.prototype.forEach.call(s.querySelectorAll('.reveal'), function (el, i) {
+      el.style.setProperty('--i', i);
+    });
+  });
+
+  var dotsBox = document.getElementById('dots');
+  var counter = document.getElementById('counter');
+  slides.forEach(function (s, i) {
+    var b = document.createElement('button');
+    b.setAttribute('aria-label', 'Slide ' + (i + 1));
+    b.addEventListener('click', function () { s.scrollIntoView({ behavior: RM ? 'auto' : 'smooth' }); });
+    dotsBox.appendChild(b);
+  });
+  var dots = Array.prototype.slice.call(dotsBox.children);
+
+  var ratios = new Map();
+  var current = 0;
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) {
+      ratios.set(e.target, e.isIntersecting ? e.intersectionRatio : 0);
+      if (e.intersectionRatio >= 0.25) e.target.classList.add('active');
+      if (!e.isIntersecting) e.target.classList.remove('active');
+    });
+    var best = -1;
+    slides.forEach(function (s, i) {
+      var r = ratios.get(s) || 0;
+      if (r > best) { best = r; current = i; }
+    });
+    dots.forEach(function (d, i) { d.classList.toggle('on', i === current); });
+    counter.textContent = String(current + 1).padStart(2, '0') + ' / ' + slides.length;
+  }, { threshold: [0, 0.25, 0.5, 0.75] });
+  slides.forEach(function (s) { io.observe(s); });
+
+  addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+      e.preventDefault();
+      slides[Math.min(current + 1, slides.length - 1)].scrollIntoView({ behavior: RM ? 'auto' : 'smooth' });
+    } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+      e.preventDefault();
+      slides[Math.max(current - 1, 0)].scrollIntoView({ behavior: RM ? 'auto' : 'smooth' });
+    }
+  });
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  /* ---------- slide 5: matrix multiply ---------- */
+  var D = 12, N = 8, FLOOR = 0.18;
+  var rnd = mulberry32(1337);
+  function vec() { var v = []; for (var i = 0; i < D; i++) v.push(rnd() * 2 - 1); return v; }
+  function norm(v) {
+    var m = Math.sqrt(v.reduce(function (s, x) { return s + x * x; }, 0));
+    return v.map(function (x) { return x / m; });
+  }
+  var q = norm(vec());
+  var corr = { 1: 0.9, 4: 0.75, 6: 0.62 };
+  var labels = ['IMG_0412', 'IMG_1033', 'DSC_0219', 'IMG_0871', 'PXL_0042', 'IMG_2210', 'DSC_1187', 'IMG_0977'];
+  var rows = labels.map(function (_, i) {
+    var b = vec(), a = corr[i] || 0;
+    return norm(b.map(function (x, j) { return a * q[j] + (1 - a) * x; }));
+  });
+  var cos = rows.map(function (r) { return r.reduce(function (s, x, j) { return s + x * q[j]; }, 0); });
+  var maxCos = Math.max.apply(null, cos);
+
+  function cellsHTML(v) {
+    return '<div class="mm-cells">' + v.map(function (x) {
+      var p = Math.round(Math.abs(x) * 78) + 6;
+      var c = x >= 0 ? 'var(--accent)' : 'var(--actor)';
+      return '<span class="mm-cell" style="background:color-mix(in srgb, ' + c + ' ' + p + '%, var(--surface-2))"></span>';
+    }).join('') + '</div>';
+  }
+  var mm = document.getElementById('mm');
+  var html = '<div class="mm-row q"><span class="mm-label">q̂ · query</span>' + cellsHTML(q) +
+             '<span class="mm-op">× Mᵀ → scores (1×N)</span></div>';
+  rows.forEach(function (r, i) {
+    html += '<div class="mm-row" id="mmr' + i + '"><span class="mm-label">' + labels[i] + '</span>' + cellsHTML(r) +
+            '<span class="mm-score"><span class="mm-track"><span class="mm-fill"></span></span><span class="mm-val">·</span></span></div>';
+  });
+  mm.innerHTML = html;
+
+  var mmStatus = document.getElementById('mm-status');
+  var mmOn = false, mmT = null;
+  function mmRow(i) { return document.getElementById('mmr' + i); }
+  function mmSet(i) {
+    mmRow(i).querySelector('.mm-fill').style.width = Math.max(0, cos[i] / maxCos * 100) + '%';
+    mmRow(i).querySelector('.mm-val').textContent = cos[i].toFixed(2);
+  }
+  function mmReset() {
+    for (var i = 0; i < N; i++) {
+      var r = mmRow(i);
+      r.className = 'mm-row';
+      r.querySelector('.mm-fill').style.width = '0';
+      r.querySelector('.mm-val').textContent = '·';
+    }
+    mmStatus.textContent = '';
+  }
+  function mmFinish() {
+    var hits = 0;
+    for (var i = 0; i < N; i++) {
+      if (cos[i] >= FLOOR) { mmRow(i).classList.add('hit'); hits++; }
+      else mmRow(i).classList.add('dim');
+    }
+    mmStatus.textContent = hits + ' rows ≥ 0.18 score floor → semantic list, fused with tag-FTS + OCR-FTS by RRF';
+  }
+  function mmStep(i) {
+    if (!mmOn) return;
+    if (i > 0) mmRow(i - 1).classList.remove('hot');
+    if (i >= N) {
+      mmFinish();
+      mmT = setTimeout(function () { if (mmOn) { mmReset(); mmStep(0); } }, 3200);
+      return;
+    }
+    mmRow(i).classList.add('hot');
+    mmSet(i);
+    mmStatus.textContent = 'dot(q̂, r̂' + (i + 1) + ') = ' + cos[i].toFixed(2) +
+      '  — vDSP_mmul computes all N in one call; shown row by row';
+    mmT = setTimeout(function () { mmStep(i + 1); }, 430);
+  }
+  if (RM) {
+    for (var i = 0; i < N; i++) mmSet(i);
+    mmFinish();
+  } else {
+    new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting && !mmOn) { mmOn = true; mmReset(); mmStep(0); }
+        else if (!e.isIntersecting && mmOn) { mmOn = false; clearTimeout(mmT); }
+      });
+    }, { threshold: 0.3 }).observe(document.getElementById('slide-mm'));
+  }
+
+  /* ---------- slide 4: merkle walk ---------- */
+  var MK_ROWS = [
+    { in: 0, ic: '▸', name: '/Volumes/T7' },
+    { in: 1, ic: '▸', name: '2023/' },
+    { in: 1, ic: '▸', name: '2024/' },
+    { in: 1, ic: '▸', name: '2025/' },
+    { in: 2, ic: '▸', name: '2025/06 June/' },
+    { in: 2, ic: '▸', name: '2025/07 July/' },
+    { in: 3, ic: '·', name: 'IMG_2214.heic' },
+    { in: 3, ic: '·', name: 'IMG_2215.heic' },
+    { in: 3, ic: '·', name: 'IMG_2216.heic' },
+    { in: 1, ic: '▸', name: 'Screenshots/' }
+  ];
+  var mkBox = document.getElementById('mk');
+  mkBox.innerHTML = MK_ROWS.map(function (r, i) {
+    return '<div class="mk-row" id="mkr' + i + '" style="--in:' + r.in + '">' +
+      '<span class="ic">' + r.ic + '</span><span class="name">' + r.name + '</span>' +
+      '<span class="fp"></span><span class="mk-pill"></span></div>';
+  }).join('');
+  var mkStatus = document.getElementById('mk-status');
+  var mkOn = false, mkT = null;
+
+  function mkR(i) { return document.getElementById('mkr' + i); }
+  function mkCheck(i) {
+    mkR(i).classList.add('on', 'checking');
+    mkR(i).querySelector('.fp').textContent = 'hashing children…';
+  }
+  function mkResult(i, kind, pill, fp) {
+    var r = mkR(i);
+    r.classList.remove('checking');
+    r.classList.add('on');
+    if (kind) r.classList.add(kind);
+    r.querySelector('.fp').textContent = fp || '';
+    var p = r.querySelector('.mk-pill');
+    p.textContent = pill;
+    p.className = 'mk-pill show ' + ({ match: 'p-skip', dirty: 'p-desc', new: 'p-new', known: 'p-known' }[kind] || '');
+  }
+  function mkStatusText(t) { mkStatus.textContent = t; }
+
+  var MK_STEPS = [
+    function () { mkCheck(0); mkStatusText('fingerprint = hash(direct children names + sizes + mtimes) — compared against dirs'); },
+    function () { mkResult(0, 'dirty', '✗ a3f9 ≠ stored 91c2 → descend', ''); },
+    function () { mkCheck(1); },
+    function () { mkResult(1, 'match', '✓ 7bd1 = 7bd1 — subtree skipped · 48,210 files', ''); },
+    function () { mkCheck(2); },
+    function () { mkResult(2, 'match', '✓ match — subtree skipped · 63,904 files', ''); },
+    function () { mkCheck(3); },
+    function () { mkResult(3, 'dirty', '✗ c4e8 ≠ stored 22aa → descend', ''); },
+    function () { mkCheck(4); },
+    function () { mkResult(4, 'match', '✓ match — skipped · 5,112 files', ''); },
+    function () { mkCheck(5); },
+    function () { mkResult(5, 'dirty', '✗ mismatch → compare children', ''); },
+    function () { mkResult(6, 'known', 'size + mtime known — skip', ''); },
+    function () { mkResult(7, 'new', 'new → upsert · queue levels 2–4', ''); },
+    function () { mkResult(8, 'new', 'new → upsert · queue levels 2–4', ''); },
+    function () { mkCheck(9); },
+    function () {
+      mkResult(9, 'match', '✓ match — subtree skipped · 9,441 files', '');
+      mkStatusText('walk complete — 2 files queued for indexing, ~300,000 untouched · changed dirs re-fingerprinted');
+    }
+  ];
+  function mkReset() {
+    MK_ROWS.forEach(function (_, i) {
+      var r = mkR(i);
+      r.className = 'mk-row';
+      r.style.setProperty('--in', MK_ROWS[i].in);
+      r.querySelector('.fp').textContent = '';
+      var p = r.querySelector('.mk-pill');
+      p.textContent = ''; p.className = 'mk-pill';
+    });
+    mkStatusText('');
+  }
+  function mkStep(i) {
+    if (!mkOn) return;
+    if (i >= MK_STEPS.length) {
+      mkT = setTimeout(function () { if (mkOn) { mkReset(); mkStep(0); } }, 3600);
+      return;
+    }
+    MK_STEPS[i]();
+    mkT = setTimeout(function () { mkStep(i + 1); }, 800);
+  }
+  if (RM) {
+    MK_STEPS.forEach(function (fn) { fn(); });
+  } else {
+    new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting && !mkOn) { mkOn = true; mkReset(); mkStep(0); }
+        else if (!e.isIntersecting && mkOn) { mkOn = false; clearTimeout(mkT); }
+      });
+    }, { threshold: 0.3 }).observe(document.getElementById('slide-mk'));
+  }
+
+  /* ---------- slide 8: face clustering ---------- */
+  var cv = document.getElementById('cl-canvas');
+  var ctx = cv.getContext('2d');
+  var clStatus = document.getElementById('cl-status');
+  var PAL = [
+    ['#0E7490', '#54B8CC'], ['#6D5BB8', '#A899E8'], ['#9A6700', '#D9A946'],
+    ['#B5486B', '#E08CA8'], ['#3A7D44', '#7FBF8A'], ['#4A6FA5', '#8FB3DE']
+  ];
+  var THRESH = 0.62, FLY = 650, PAUSE = 300, HOLD = 3200;
+  var W = 0, H = 0;
+  var faces = [], clusters = [], fi = 0, phase = 'fly', cur = null, t0 = 0, holdUntil = 0;
+  var running = false, raf = null;
+
+  function isDark() {
+    var t = document.documentElement.getAttribute('data-theme');
+    if (t) return t === 'dark';
+    return matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+  function token(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+  function gauss(r) {
+    var u = 0, v = 0;
+    while (u === 0) u = r();
+    while (v === 0) v = r();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+  function sizeCanvas() {
+    var rect = cv.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    W = rect.width; H = rect.height;
+    cv.width = Math.max(1, W * dpr); cv.height = Math.max(1, H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  function buildRun() {
+    var r = mulberry32(2024);
+    var cx = [[0.28, 0.32], [0.68, 0.26], [0.42, 0.72], [0.78, 0.66]];
+    var order = [0, 1, 0, 2, 1, 0, 3, 2, 1, 3, 0, 2, 1, 3, 2, 0, 1, 3, 2, 3];
+    faces = order.map(function (k) {
+      return { x: (cx[k][0] + gauss(r) * 0.05) * W, y: (cx[k][1] + gauss(r) * 0.055) * H };
+    });
+    faces.splice(7, 0, { x: 0.12 * W, y: 0.82 * H });
+    faces.splice(15, 0, { x: 0.93 * W, y: 0.44 * H });
+    clusters = []; fi = 0; phase = 'fly'; cur = null;
+    clStatus.textContent = '';
+  }
+  function simOf(d) { return Math.max(0, 1 - d / (0.42 * Math.min(W, H))); }
+  function settle(f) {
+    var bi = -1, bd = Infinity;
+    clusters.forEach(function (c, i) {
+      var d = Math.hypot(c.x - f.x, c.y - f.y);
+      if (d < bd) { bd = d; bi = i; }
+    });
+    var sim = clusters.length ? simOf(bd) : 0;
+    if (clusters.length && sim >= THRESH) {
+      var c = clusters[bi];
+      c.members.push(f);
+      c.x = c.members.reduce(function (s, m) { return s + m.x; }, 0) / c.members.length;
+      c.y = c.members.reduce(function (s, m) { return s + m.y; }, 0) / c.members.length;
+      f.ci = bi;
+      clStatus.textContent = 'face ' + (fi + 1) + ' · best centroid dot ' + sim.toFixed(2) +
+        ' ≥ 0.62 → joins C' + (bi + 1) + ' (' + c.members.length + ' faces, centroid updated)';
+    } else {
+      clusters.push({ x: f.x, y: f.y, members: [f] });
+      f.ci = clusters.length - 1;
+      clStatus.textContent = 'face ' + (fi + 1) + ' · ' +
+        (clusters.length > 1 ? 'best centroid dot ' + sim.toFixed(2) + ' < 0.62' : 'no clusters yet') +
+        ' → founds C' + clusters.length;
+    }
+  }
+  function drawFace(x, y, col) {
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(x, y, 8, 0, 7); ctx.fill();
+    var bg = token('--surface');
+    ctx.fillStyle = bg;
+    ctx.beginPath(); ctx.arc(x - 2.6, y - 1.9, 1.15, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + 2.6, y - 1.9, 1.15, 0, 7); ctx.fill();
+    ctx.strokeStyle = bg; ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.arc(x, y + 0.8, 3.5, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    var dark = isDark();
+    var faint = token('--faint');
+    clusters.forEach(function (c, i) {
+      var col = PAL[i % PAL.length][dark ? 1 : 0];
+      var rad = 20;
+      c.members.forEach(function (m) { rad = Math.max(rad, Math.hypot(m.x - c.x, m.y - c.y) + 16); });
+      ctx.beginPath(); ctx.arc(c.x, c.y, rad, 0, 7);
+      ctx.fillStyle = col + '17'; ctx.fill();
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = col + '77'; ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(c.x, c.y, 2.6, 0, 7); ctx.fill();
+      ctx.font = '10px ui-monospace, Menlo, monospace';
+      ctx.fillStyle = faint;
+      ctx.fillText('C' + (i + 1) + ' · ' + c.members.length, c.x + 7, c.y - 7);
+      c.members.forEach(function (m) { drawFace(m.x, m.y, col); });
+    });
+    if (phase === 'pause' && fi < faces.length) {
+      var f = faces[fi], c2 = clusters[f.ci];
+      ctx.strokeStyle = PAL[f.ci % PAL.length][dark ? 1 : 0];
+      ctx.beginPath(); ctx.moveTo(f.x, f.y); ctx.lineTo(c2.x, c2.y); ctx.stroke();
+    }
+    if (cur && phase === 'fly') drawFace(cur.px, cur.py, dark ? '#9AA4AF' : '#5C6570');
+  }
+  function frame(ts) {
+    if (!running) return;
+    if (phase === 'fly') {
+      if (!cur) {
+        if (fi >= faces.length) {
+          phase = 'hold'; holdUntil = ts + HOLD;
+          clStatus.textContent = faces.length + ' faces → ' + clusters.length +
+            ' clusters · assignFaces + refreshClusterCovers · restarting…';
+        } else {
+          cur = { sx: -14, sy: H * 0.5, px: -14, py: H * 0.5 };
+          t0 = ts;
+        }
+      }
+      if (cur) {
+        var p = Math.min(1, (ts - t0) / FLY);
+        var e2 = 1 - Math.pow(1 - p, 3);
+        var f2 = faces[fi];
+        cur.px = cur.sx + (f2.x - cur.sx) * e2;
+        cur.py = cur.sy + (f2.y - cur.sy) * e2;
+        if (p >= 1) { settle(f2); phase = 'pause'; holdUntil = ts + PAUSE; }
+      }
+    } else if (phase === 'pause') {
+      if (ts >= holdUntil) { fi++; cur = null; phase = 'fly'; }
+    } else if (phase === 'hold') {
+      if (ts >= holdUntil) buildRun();
+    }
+    draw();
+    raf = requestAnimationFrame(frame);
+  }
+  function runInstant() {
+    while (fi < faces.length) { settle(faces[fi]); fi++; }
+    clStatus.textContent = faces.length + ' faces → ' + clusters.length + ' clusters (dot ≥ 0.62 joins; below founds new)';
+    draw();
+  }
+
+  new ResizeObserver(function () {
+    sizeCanvas();
+    buildRun();
+    if (RM) runInstant(); else draw();
+  }).observe(cv);
+
+  if (RM) {
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { draw(); });
+    new MutationObserver(function () { draw(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  } else {
+    new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting && !running) { running = true; raf = requestAnimationFrame(frame); }
+        else if (!e.isIntersecting && running) { running = false; if (raf) cancelAnimationFrame(raf); }
+      });
+    }, { threshold: 0.3 }).observe(document.getElementById('slide-cl'));
+  }
+})();
+</script>

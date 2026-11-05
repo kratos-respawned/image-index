@@ -62,6 +62,24 @@ struct IndexProgressView: View {
                 Text("Reading text in photos \(progress.ocrDone.formatted()) / \(progress.ocrTotal.formatted())")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            case .video:
+                ProgressView(
+                    value: Double(progress.videoDone),
+                    total: Double(max(progress.videoTotal, 1))
+                )
+                .controlSize(.small)
+                Text("Watching videos \(progress.videoDone.formatted()) / \(progress.videoTotal.formatted())")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .sounds:
+                ProgressView(
+                    value: Double(progress.soundDone),
+                    total: Double(max(progress.soundTotal, 1))
+                )
+                .controlSize(.small)
+                Text("Listening to videos \(progress.soundDone.formatted()) / \(progress.soundTotal.formatted())")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             case .done:
                 Label("Indexed \(progress.discovered.formatted()) files", systemImage: "checkmark.circle.fill")
                     .font(.caption)

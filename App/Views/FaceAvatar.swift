@@ -30,7 +30,12 @@ struct FaceAvatar: View {
     }
 
     private func load() async {
-        guard let thumb = await store.thumbnail(assetID: summary.coverAssetID, relPath: summary.coverRelPath) else { return }
+        let source = if let time = summary.coverTime {
+            await store.videoFrame(relPath: summary.coverRelPath, at: time)
+        } else {
+            await store.thumbnail(assetID: summary.coverAssetID, relPath: summary.coverRelPath)
+        }
+        guard let thumb = source else { return }
         let rect = summary.coverRect
         // Pad the face box a little; CGImage cropping uses top-left pixels.
         let pad = 0.25

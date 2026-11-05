@@ -62,12 +62,13 @@ final class LibrarySession {
                 }
             }
             // People needs the locally-generated face model (see
-            // tools/convert_face_model.py); without it the pass waits.
+            // tools/convert_sface_model.py); without it the pass waits.
             if faceStore.isAvailable, let faceEncoder = try? await faceStore.loadEncoder() {
                 await indexer.setFaceEncoder(faceEncoder)
             } else {
-                modelNote = modelNote ?? "People disabled — run tools/convert_face_model.py once"
+                modelNote = modelNote ?? "People disabled — run tools/convert_sface_model.py once"
             }
+            await indexer.setOptions(.saved())
             try? await indexer.run()
 
             // After indexing settles, upgrade offline place names via Apple's
@@ -103,6 +104,13 @@ final class LibrarySession {
             guard let self else { return }
             guard await !self.indexer.isRunning else { return }
             try? await self.indexer.run()
+        }
+    }
+
+    func apply(_ options: IndexOptions) {
+        Task { [weak self] in
+            await self?.indexer.setOptions(options)
+            self?.rescan()
         }
     }
 
