@@ -25,5 +25,15 @@ struct RootView: View {
         } message: {
             Text(model.lastError ?? "")
         }
+        .sheet(
+            isPresented: Binding(
+                get: { model.cloud.newRecoveryKey != nil },
+                set: { if !$0 { model.cloud.confirmRecoveryKeySaved() } }
+            )
+        ) {
+            NewRecoveryKeySheet(recoveryKey: model.cloud.newRecoveryKey ?? "") {
+                model.cloud.confirmRecoveryKeySaved()
+            }
+        }
     }
 }

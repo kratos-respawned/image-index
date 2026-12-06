@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Typed client for r2-drive-backend. Auth is better-auth's cookie session
 /// (`better-auth.session_token`): the URLSession cookie jar captures it at
@@ -8,9 +9,15 @@ import Foundation
 /// File bytes never flow through the API server: uploads PUT directly to a
 /// presigned R2 URL (exact Content-Type and Content-Length are part of the
 /// signature), downloads GET from one.
+///
+/// Encryption happens here, so callers work with plaintext names, paths and
+/// bytes: names and paths are encrypted per segment on the way out and
+/// decrypted on the way in, and every uploaded blob is sealed with the
+/// account key before it leaves the Mac.
 public final class CloudClient: Sendable {
     public let baseURL: URL
     private let session: URLSession
+    private let unlocked = Mutex<CloudCrypto?>(nil)
 
     public init(baseURL: URL) {
         self.baseURL = baseURL
@@ -55,19 +62,93 @@ public final class CloudClient: Sendable {
         return try decode(Reply.self, from: data).user
     }
 
+    // MARK: Encryption key
+
+    /// Every file call needs the verified key; until then they throw `.locked`.
+    public func unlock(with crypto: CloudCrypto) {
+        unlocked.withLock { $0 = crypto }
+    }
+
+    public func lock() {
+        unlocked.withLock { $0 = nil }
+    }
+
+    func crypto() throws -> CloudCrypto {
+        guard let crypto = unlocked.withLock({ $0 }) else { throw CloudError.locked }
+        return crypto
+    }
+
+    /// The account's opaque key check, nil until the first device sets it.
+    public func keyCheck() async throws -> String? {
+        struct Reply: Decodable { let check: String? }
+        return try decode(Reply.self, from: try await send("GET", "api/keys/check")).check
+    }
+
+    /// Set-once: the server answers 409 when another device got there first.
+    public func setKeyCheck(_ check: String) async throws {
+        struct Body: Encodable { let check: String }
+        _ = try await send("PUT", "api/keys/check", body: Body(check: check))
+    }
+
     // MARK: Files (/api/files)
 
     public func list(path: String) async throws -> FileListing {
-        let query = path.isEmpty ? [:] : ["path": path]
-        let data = try await send("GET", "api/files", query: query)
-        return try decode(FileListing.self, from: data)
+        let crypto = try crypto()
+        let remotePath = try crypto.encryptPath(path)
+        let query = remotePath.isEmpty ? [:] : ["path": remotePath]
+        var listing = try decode(FileListing.self, from: try await send("GET", "api/files", query: query))
+        listing.currentPath = crypto.decryptPath(listing.currentPath)
+        listing.parentPath = listing.parentPath.map(crypto.decryptPath)
+        listing.items = listing.items.map { item in
+            var item = item
+            if !item.path.hasPrefix(".") {
+                item.name = crypto.decryptName(item.name)
+            }
+            item.path = crypto.decryptPath(item.path)
+            item.parentPath = item.parentPath.map(crypto.decryptPath)
+            return item
+        }
+        return listing
     }
 
-    /// `thumbnail` reserves a companion presigned PUT at `thumb/<key>` —
-    /// the slot the web UI's grid previews are served from.
-    public func requestUpload(
-        name: String, contentType: String, sizeBytes: Int, parentPath: String,
-        thumbnail: (sizeBytes: Int, contentType: String)? = nil
+    /// Small payloads (thumbnails, manifest): encrypted in memory, then
+    /// presign, PUT and commit.
+    public func upload(_ data: Data, name: String, parentPath: String) async throws -> RemoteFile {
+        let crypto = try crypto()
+        let ticket = try await requestUpload(
+            name: name, sizeBytes: CloudCrypto.encryptedSize(plaintextSize: data.count),
+            parentPath: parentPath, thumbnailBytes: nil, crypto: crypto
+        )
+        let sealed = try crypto.encrypt(data, objectKey: ticket.key)
+        try await putPresigned(ticket.url, data: sealed)
+        return try await commitFile(key: ticket.key, name: name, sizeBytes: sealed.count, parentPath: parentPath, crypto: crypto)
+    }
+
+    /// Originals can be gigabytes, so they are encrypted 1 MiB at a time
+    /// while the request body is sent: no temporary copy, constant memory.
+    /// `thumbnail` fills the companion slot at `thumb/<key>` the web UI's
+    /// grid previews are served from.
+    public func upload(fileAt fileURL: URL, name: String, parentPath: String, thumbnail: Data?) async throws -> RemoteFile {
+        let crypto = try crypto()
+        let plainSize = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let sealedSize = CloudCrypto.encryptedSize(plaintextSize: plainSize)
+        let ticket = try await requestUpload(
+            name: name, sizeBytes: sealedSize, parentPath: parentPath,
+            thumbnailBytes: thumbnail.map { CloudCrypto.encryptedSize(plaintextSize: $0.count) },
+            crypto: crypto
+        )
+        if let thumbnail, let thumbURL = ticket.thumbnailUrl {
+            try await putPresigned(thumbURL, data: crypto.encrypt(thumbnail, objectKey: "thumb/\(ticket.key)"))
+        }
+        let body = SealedUploadBody(
+            crypto: crypto, fileURL: fileURL, objectKey: ticket.key, sealedSize: sealedSize
+        )
+        try await putSealed(ticket.url, body: body)
+        return try await commitFile(key: ticket.key, name: name, sizeBytes: sealedSize, parentPath: parentPath, crypto: crypto)
+    }
+
+    private func requestUpload(
+        name: String, sizeBytes: Int, parentPath: String, thumbnailBytes: Int?, crypto: CloudCrypto
     ) async throws -> UploadTicket {
         struct ThumbSpec: Encodable {
             let size: Int
@@ -82,41 +163,51 @@ public final class CloudClient: Sendable {
         let data = try await send(
             "POST", "api/files/upload-url",
             body: Body(
-                name: name, contentType: contentType, size: sizeBytes, parentPath: parentPath,
-                thumbnail: thumbnail.map { ThumbSpec(size: $0.sizeBytes, contentType: $0.contentType) }
+                name: try remoteName(name, in: parentPath, crypto: crypto),
+                contentType: Self.sealedContentType, size: sizeBytes,
+                parentPath: try crypto.encryptPath(parentPath),
+                thumbnail: thumbnailBytes.map { ThumbSpec(size: $0, contentType: Self.sealedContentType) }
             )
         )
         return try decode(UploadTicket.self, from: data)
     }
 
-    /// Step 3 of an upload: make the object visible after the presigned PUT.
-    public func commitFile(
-        key: String, name: String, contentType: String, sizeBytes: Int, parentPath: String
+    /// Makes the object visible after the presigned PUT.
+    private func commitFile(
+        key: String, name: String, sizeBytes: Int, parentPath: String, crypto: CloudCrypto
     ) async throws -> RemoteFile {
         struct Body: Encodable {
             let key, name, contentType: String
             let size: Int
             let parentPath: String
+            let enc = 1
         }
         let data = try await send(
             "POST", "api/files",
-            body: Body(key: key, name: name, contentType: contentType, size: sizeBytes, parentPath: parentPath)
+            body: Body(
+                key: key, name: try remoteName(name, in: parentPath, crypto: crypto),
+                contentType: Self.sealedContentType, size: sizeBytes,
+                parentPath: try crypto.encryptPath(parentPath)
+            )
         )
-        return try decode(RemoteFile.self, from: data)
+        var file = try decode(RemoteFile.self, from: data)
+        file.name = name
+        file.path = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
+        file.parentPath = parentPath
+        return file
     }
 
     /// Idempotent: an existing folder at the same path counts as success
-    /// (returns nil). On creation, returns the server's actual `path` for
-    /// the folder when the response carries the created row — the backend
-    /// may normalize folder names (lowercase, spaces/hyphens → `_`), so the
-    /// requested name and the stored path can differ.
+    /// (returns nil). On creation, returns the created row's `path`.
     @discardableResult
     public func createFolder(name: String, parentPath: String) async throws -> String? {
         struct Body: Encodable { let name, parentPath: String }
         struct Created: Decodable { let path: String? }
+        let crypto = try crypto()
+        let body = Body(name: try remoteName(name, in: parentPath, crypto: crypto), parentPath: try crypto.encryptPath(parentPath))
         do {
-            let data = try await send("POST", "api/files/folder", body: Body(name: name, parentPath: parentPath))
-            return (try? JSONDecoder().decode(Created.self, from: data))?.path
+            let data = try await send("POST", "api/files/folder", body: body)
+            return (try? JSONDecoder().decode(Created.self, from: data))?.path.map(crypto.decryptPath)
         } catch let error as CloudError where error.isAlreadyExists {
             return nil
         }
@@ -127,26 +218,101 @@ public final class CloudClient: Sendable {
         _ = try await send("DELETE", "api/files/\(id)")
     }
 
-    /// Short-lived (1 h) presigned GET for the object's bytes.
-    public func downloadURL(forID id: Int64) async throws -> URL {
-        struct Reply: Decodable { let url: String }
-        let data = try await send("GET", "api/files/\(id)")
-        let reply = try decode(Reply.self, from: data)
+    /// The id of a folder from before encryption, found by its stored
+    /// plaintext path, which must not be encrypted on the way out. Only for
+    /// deleting an unencrypted copy the user agreed to replace.
+    public func unencryptedFolderID(path: String) async throws -> Int64? {
+        let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+        let query = parent.isEmpty ? [:] : ["path": parent]
+        let listing = try decode(FileListing.self, from: try await send("GET", "api/files", query: query))
+        return listing.items.first { $0.isFolder && $0.path == path }?.id
+    }
+
+    /// Small objects (manifest, thumbnails), decrypted in memory.
+    public func data(forID id: Int64) async throws -> Data {
+        let crypto = try crypto()
+        let object = try await downloadURL(forID: id, expectedKey: nil)
+        return try crypto.decrypt(try await fetch(object.url), objectKey: object.key)
+    }
+
+    /// Decrypts as the bytes arrive into a partial file next to
+    /// `destination`, which takes its place only once the last chunk
+    /// verifies. `expectedKey` is the storage key the library recorded, so
+    /// the server can't swap in another of this account's files.
+    public func download(id: Int64, expectedKey: String?, to destination: URL) async throws {
+        let crypto = try crypto()
+        let object = try await downloadURL(forID: id, expectedKey: expectedKey)
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partial = destination.deletingLastPathComponent()
+            .appending(path: ".\(destination.lastPathComponent).\(UUID().uuidString).partial")
+        guard fm.createFile(atPath: partial.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partial.path])
+        }
+        defer { try? fm.removeItem(at: partial) }
+        let output = try FileHandle(forWritingTo: partial)
+        defer { try? output.close() }
+
+        let receiver = SealedDownload(opener: BlobOpener(crypto: crypto, objectKey: object.key), output: output)
+        try await receiver.run(session.dataTask(with: object.url))
+        try output.close()
+        try? fm.removeItem(at: destination)
+        try fm.moveItem(at: partial, to: destination)
+    }
+
+    /// One byte range of an object, and the object's total size from
+    /// `Content-Range`. 403 means the presigned URL expired.
+    func fetch(_ url: URL, range: Range<Int>) async throws -> (data: Data, totalSize: Int) {
+        var request = URLRequest(url: url)
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw CloudError.invalidResponse("not an HTTP response")
+        }
+        guard http.statusCode == 206 else {
+            throw CloudError.http(status: http.statusCode, message: "range download failed")
+        }
+        guard let total = (http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last).flatMap({ Int($0) }),
+              data.count == range.count
+        else { throw CloudError.invalidResponse("storage did not return the requested byte range") }
+        return (data, total)
+    }
+
+    /// Short-lived (1 h) presigned GET plus the storage key to decrypt it
+    /// with. Unencrypted objects are refused: a hostile server could forge them.
+    func downloadURL(forID id: Int64, expectedKey: String?) async throws -> (url: URL, key: String) {
+        struct Reply: Decodable {
+            let url: String
+            let key: String?
+            let enc: Int?
+        }
+        let reply = try decode(Reply.self, from: try await send("GET", "api/files/\(id)"))
+        guard reply.enc == 1 else { throw CloudError.unencrypted }
+        guard let key = reply.key, !key.isEmpty, expectedKey == nil || expectedKey == key else {
+            throw CloudError.invalidResponse("the server returned a different file than the library expects")
+        }
         guard let url = URL(string: reply.url) else {
             throw CloudError.invalidResponse("bad presigned URL")
         }
-        return url
+        return (url, key)
+    }
+
+    /// Names inside the `.imageindex` system namespace stay in plaintext.
+    private func remoteName(_ name: String, in parentPath: String, crypto: CloudCrypto) throws -> String {
+        CloudCrypto.isSystemPath(parentPath.isEmpty ? name : parentPath) ? name : try crypto.encryptName(name)
     }
 
     // MARK: Direct R2 transfer (presigned, no cookies involved)
 
-    public func putPresigned(_ urlString: String, data: Data, contentType: String) async throws {
+    private static let sealedContentType = "application/octet-stream"
+
+    private func putPresigned(_ urlString: String, data: Data) async throws {
         guard let url = URL(string: urlString) else {
             throw CloudError.invalidResponse("bad presigned URL")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.sealedContentType, forHTTPHeaderField: "Content-Type")
         let (body, response) = try await session.upload(for: request, from: data)
         guard let http = response as? HTTPURLResponse else {
             throw CloudError.invalidResponse("not an HTTP response")
@@ -159,39 +325,36 @@ public final class CloudClient: Sendable {
         }
     }
 
-    /// Streaming PUT from disk — originals can be gigabytes; never buffer
-    /// them in memory.
-    public func putPresignedFile(_ urlString: String, fileURL: URL, contentType: String) async throws {
+    /// The presigned PUT signs the length, so it is set explicitly and the
+    /// body goes out fixed-length, never chunked.
+    private func putSealed(_ urlString: String, body: SealedUploadBody) async throws {
         guard let url = URL(string: urlString) else {
             throw CloudError.invalidResponse("bad presigned URL")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        let (body, response) = try await session.upload(for: request, fromFile: fileURL)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        request.setValue(Self.sealedContentType, forHTTPHeaderField: "Content-Type")
+        request.setValue("\(body.sealedSize)", forHTTPHeaderField: "Content-Length")
+        request.httpBodyStream = body.makeStream()
+        let result: (Data, URLResponse)
+        do {
+            result = try await session.data(for: request, delegate: body)
+        } catch {
+            await body.finish()
+            throw body.failure ?? error
+        }
+        await body.finish()
+        if let failure = body.failure { throw failure }
+        guard let http = result.1 as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (result.1 as? HTTPURLResponse)?.statusCode ?? -1
             throw CloudError.http(
                 status: status,
-                message: "storage upload failed: \(String(data: body.prefix(300), encoding: .utf8) ?? "")"
+                message: "storage upload failed: \(String(data: result.0.prefix(300), encoding: .utf8) ?? "")"
             )
         }
     }
 
-    /// Streaming download to disk (originals); moves into place atomically.
-    public func download(_ url: URL, to destination: URL) async throws {
-        let (temp, response) = try await session.download(from: url)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            try? FileManager.default.removeItem(at: temp)
-            throw CloudError.http(status: (response as? HTTPURLResponse)?.statusCode ?? -1, message: "download failed")
-        }
-        let fm = FileManager.default
-        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fm.removeItem(at: destination)
-        try fm.moveItem(at: temp, to: destination)
-    }
-
-    public func fetch(_ url: URL) async throws -> Data {
+    private func fetch(_ url: URL) async throws -> Data {
         let (data, response) = try await session.data(from: url)
         guard let http = response as? HTTPURLResponse else {
             throw CloudError.invalidResponse("not an HTTP response")

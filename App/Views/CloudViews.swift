@@ -15,8 +15,130 @@ struct CloudWelcomePane: View {
         case .signedOut:
             CloudAuthForm()
         case .signedIn(let user):
-            CloudLibraryList(user: user)
+            if model.cloud.keyState == .ready {
+                CloudLibraryList(user: user)
+            } else {
+                VStack(spacing: 10) {
+                    CloudKeyPane()
+                    Button("Sign Out", role: .destructive) {
+                        Task { await model.cloud.signOut() }
+                    }
+                    .controlSize(.small)
+                }
+            }
         }
+    }
+}
+
+/// Shown while signed in without a verified key: nothing is synced or
+/// browsed until this Mac holds the account's encryption key.
+struct CloudKeyPane: View {
+    @Environment(AppModel.self) private var model
+    @State private var recoveryKey = ""
+    @State private var hasRecoveryKey = false
+
+    var body: some View {
+        VStack(spacing: 10) {
+            switch model.cloud.keyState {
+            case .checking, .ready:
+                ProgressView("Checking your encryption key…").controlSize(.small)
+            case .needsSetup where !hasRecoveryKey:
+                Text("Cloud files are encrypted on this Mac before upload. Set up encryption for this account, or enter the recovery key you already have.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                Button("Set Up Encryption on This Account") {
+                    Task { await model.cloud.createKey() }
+                }
+                .buttonStyle(.borderedProminent)
+                Button("I Already Have a Recovery Key") {
+                    hasRecoveryKey = true
+                }
+            case .needsSetup, .needsRecoveryKey:
+                Text("Your cloud files are encrypted. Enter your recovery key to open them on this Mac.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                SecureField("XXXX-XXXX-XXXX-…", text: $recoveryKey)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 320)
+                    .onSubmit(unlock)
+                Button("Unlock", action: unlock)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(recoveryKey.isEmpty)
+            case .failed(let message):
+                Text(message)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                Button("Try Again") {
+                    Task { await model.cloud.setUpKey() }
+                }
+            }
+
+            if let error = model.cloud.errorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+        }
+    }
+
+    private func unlock() {
+        let text = recoveryKey
+        let cloud = model.cloud
+        Task { await cloud.enterRecoveryKey(text) }
+    }
+}
+
+/// The recovery key with a copy button, for the one-time sheet and Settings.
+struct RecoveryKeyView: View {
+    let recoveryKey: String
+
+    var body: some View {
+        HStack {
+            Text(recoveryKey)
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+            Button {
+                let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+                let pasteboard = NSPasteboard.general
+                pasteboard.declareTypes([.string, concealed], owner: nil)
+                pasteboard.setString(recoveryKey, forType: .string)
+                pasteboard.setData(Data(), forType: concealed)
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+        }
+    }
+}
+
+/// Shown once after this Mac creates the account's key. Losing the key
+/// means losing the cloud copy, since the server cannot decrypt anything.
+struct NewRecoveryKeySheet: View {
+    let recoveryKey: String
+    let done: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Save your recovery key")
+                .font(.title2.bold())
+            Text("Your photos are encrypted on this Mac before they are uploaded. This key is the only way to open them on another device or after reinstalling. The server cannot recover it for you.")
+            RecoveryKeyView(recoveryKey: recoveryKey)
+            Text("Copy it into your password manager now. You can see it again later in Settings after confirming it's you.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("I Saved It", action: done)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
+        .interactiveDismissDisabled()
     }
 }
 
@@ -278,6 +400,7 @@ struct SyncStatusView: View {
                 .foregroundStyle(progress.phase == .failed ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
+                .help(progress.skippedNames.joined(separator: "\n"))
         }
     }
 
@@ -289,6 +412,8 @@ struct SyncStatusView: View {
         case .originals: "Uploading files \(progress.originalsUploaded)/\(progress.originalsTotal)"
         case .index: "Uploading search index…"
         case .manifest: "Publishing manifest…"
+        case .done where !progress.skippedNames.isEmpty:
+            "Synced to cloud · \(progress.skippedNames.count) skipped, names too long to encrypt"
         case .done: "Synced to cloud"
         case .failed: progress.errorMessage ?? "Sync failed"
         }

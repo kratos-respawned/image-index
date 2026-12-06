@@ -22,7 +22,10 @@ import UniformTypeIdentifiers
 /// (`cloud-sync.json`) remembers each uploaded object's size+mtime and the
 /// last uploaded database hash. If the ledger is lost, uploads that collide
 /// with existing remote objects heal by list-delete-retry; a remote wiped
-/// of its manifest resets the ledger for a clean full re-upload.
+/// of its manifest resets the ledger for a clean full re-upload. A ledger
+/// from before encryption only syncs once the user agrees to delete the
+/// unencrypted copy from the server; everything is then uploaded again
+/// encrypted.
 public actor CloudSyncEngine {
     public struct Progress: Sendable, Equatable {
         public enum Phase: String, Sendable {
@@ -38,6 +41,8 @@ public actor CloudSyncEngine {
         public var uploadedBytes: Int64 = 0
         public var indexDBUploaded = false
         public var errorMessage: String?
+        /// Library-relative paths left out because a name is too long to encrypt.
+        public var skippedNames: [String] = []
 
         public init() {}
     }
@@ -116,7 +121,7 @@ public actor CloudSyncEngine {
 
     // MARK: Sync
 
-    public func sync() async throws {
+    public func sync(replacingUnencryptedCopy: Bool = false) async throws {
         guard !running else { return }
         running = true
         defer { running = false }
@@ -126,7 +131,7 @@ public actor CloudSyncEngine {
         publish()
 
         do {
-            try await performSync()
+            try await performSync(replacingUnencryptedCopy: replacingUnencryptedCopy)
             progress.phase = .done
             publish()
         } catch {
@@ -137,11 +142,18 @@ public actor CloudSyncEngine {
         }
     }
 
-    private func performSync() async throws {
+    private func performSync(replacingUnencryptedCopy: Bool) async throws {
         var loaded = state ?? CloudSyncState.loadOrCreate(
             indexDirectory: db.indexDirectory, libraryName: libraryName
         )
         loaded.libraryName = libraryName
+        if loaded.remoteEncrypted != true {
+            guard replacingUnencryptedCopy else { throw CloudError.unencryptedCopy }
+            try await deleteUnencryptedCopy(of: loaded)
+            loaded.resetRemoteKnowledge()
+            loaded.remoteEncrypted = true
+            try loaded.save(indexDirectory: db.indexDirectory)
+        }
         ensuredFolders = []
         resolvedFolders = [:]
         let libFolder = "\(SyncManifest.remoteRootFolder)/\(loaded.libraryID)"
@@ -168,6 +180,18 @@ public actor CloudSyncEngine {
         }
         let dbHash = try await syncIndexDB(libFolder: libFolder)
         try await publishManifest(libFolder: libFolder, dbHash: dbHash, assetCount: present.count)
+    }
+
+    /// Deletes the originals folder and the `.imageindex/<id>` folder an
+    /// unencrypted sync left behind, found by the plaintext paths the old
+    /// ledger recorded. Any failure stops the sync before anything uploads.
+    private func deleteUnencryptedCopy(of ledger: CloudSyncState) async throws {
+        let folders = [ledger.remoteFilesFolder, "\(SyncManifest.remoteRootFolder)/\(ledger.libraryID)"]
+        for case let path? in folders where !path.isEmpty {
+            guard let id = try await client.unencryptedFolderID(path: path) else { continue }
+            do { try await client.deleteObject(id: id) }
+            catch let error as CloudError where error.isNotFound {}
+        }
     }
 
     // MARK: Thumbnails (system namespace, HEIC, app-consumed)
@@ -204,7 +228,6 @@ public actor CloudSyncEngine {
                 let remote = try await Self.uploadObject(
                     client: client,
                     name: "\(next.assetID).heic",
-                    contentType: "image/heic",
                     data: data,
                     parentPath: shardFolder,
                     replacingID: replacing
@@ -242,17 +265,17 @@ public actor CloudSyncEngine {
         let candidates = try db.assetSyncCandidates()
         let ledger = state?.originals ?? [:]
 
-        // Resolve (or adopt) the user-visible root folder for this library.
-        let filesFolder: String
-        if let known = state?.remoteFilesFolder {
-            filesFolder = known
-        } else {
-            filesFolder = try await resolveFolder(name: libraryName, requestedPath: libraryName, parentActual: "")
-            state?.remoteFilesFolder = filesFolder
-        }
-
-        var toUpload = candidates.filter { ledger["\($0.id)"]?.version != $0.version }
+        let changed = candidates.filter { ledger["\($0.id)"]?.version != $0.version }
+        let fits = { (asset: AssetSyncCandidate) in CloudCrypto.namesFit("\(self.libraryName)/\(asset.relPath)") }
+        progress.skippedNames = changed.filter { !fits($0) }.map(\.relPath)
+        var toUpload = changed.filter(fits)
         toUpload.sort { $0.fileSize < $1.fileSize } // quick wins first
+
+        // Resolve (or adopt) the user-visible root folder for this library.
+        if !toUpload.isEmpty && state?.remoteFilesFolder == nil {
+            state?.remoteFilesFolder = try await resolveFolder(name: libraryName, requestedPath: libraryName, parentActual: "")
+        }
+        let filesFolder = state?.remoteFilesFolder ?? ""
         let stale = ledger.keys.filter { Int64($0).map { !present.contains($0) } ?? true }
 
         progress.originalsTotal = toUpload.count
@@ -295,16 +318,13 @@ public actor CloudSyncEngine {
                 let sizeBytes = Int(asset.fileSize)
                 // JPEG companion so the web drive shows real previews
                 // (browsers can't decode our HEIC thumbs).
-                let companion: (data: Data, contentType: String)? = asset.kind == .photo
+                let companion = asset.kind == .photo
                     ? Self.jpegPreview(fromImageAt: ThumbnailStore.diskURL(thumbsDir: thumbsDir, assetID: asset.id))
-                        .map { (data: $0, contentType: "image/jpeg") }
                     : nil
                 let remote = try await Self.uploadFile(
                     client: client,
                     name: asset.fileName,
-                    contentType: Self.mimeType(forExtension: (asset.fileName as NSString).pathExtension),
                     fileURL: fileURL,
-                    sizeBytes: sizeBytes,
                     parentPath: parent,
                     replacingID: replacing,
                     thumbnail: companion
@@ -345,22 +365,21 @@ public actor CloudSyncEngine {
         defer { try? FileManager.default.removeItem(at: snapshotURL) }
         try db.snapshot(to: snapshotURL)
         let dbHash = try SyncManifest.sha256(ofFileAt: snapshotURL)
-        let dbData = try Data(contentsOf: snapshotURL, options: .mappedIfSafe)
-        lastSnapshotSize = dbData.count
+        lastSnapshotSize = try snapshotURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
 
         if dbHash != state?.lastIndexDBHash || state?.indexDBRemoteID == nil {
-            let remote = try await Self.uploadObject(
+            let remote = try await Self.uploadFile(
                 client: client,
                 name: SyncManifest.indexFileName,
-                contentType: "application/octet-stream",
-                data: dbData,
+                fileURL: snapshotURL,
                 parentPath: libFolder,
-                replacingID: state?.indexDBRemoteID
+                replacingID: state?.indexDBRemoteID,
+                thumbnail: nil
             )
             state?.indexDBRemoteID = remote.id
             state?.lastIndexDBHash = dbHash
             progress.indexDBUploaded = true
-            progress.uploadedBytes += Int64(dbData.count)
+            progress.uploadedBytes += Int64(lastSnapshotSize)
             saveState()
         }
         return dbHash
@@ -393,7 +412,6 @@ public actor CloudSyncEngine {
         let remote = try await Self.uploadObject(
             client: client,
             name: SyncManifest.fileName,
-            contentType: "application/json",
             data: manifestData,
             parentPath: libFolder,
             replacingID: state?.manifestRemoteID
@@ -454,7 +472,7 @@ public actor CloudSyncEngine {
 
     // MARK: Building blocks
 
-    /// Upload via the presign → PUT → commit dance, replacing any previous
+    /// Encrypted upload (see `CloudClient.upload`), replacing any previous
     /// version. The backend refuses duplicate names, so a replace deletes
     /// first; when the ledger's remote ID is missing or wrong (state file
     /// lost, another machine synced), the collision heals by looking the
@@ -462,49 +480,28 @@ public actor CloudSyncEngine {
     private static func uploadObject(
         client: CloudClient,
         name: String,
-        contentType: String,
         data: Data,
         parentPath: String,
         replacingID: Int64?
     ) async throws -> RemoteFile {
         try await replacing(client: client, name: name, parentPath: parentPath, replacingID: replacingID) {
-            let ticket = try await client.requestUpload(
-                name: name, contentType: contentType, sizeBytes: data.count, parentPath: parentPath
-            )
-            try await client.putPresigned(ticket.url, data: data, contentType: contentType)
-            return try await client.commitFile(
-                key: ticket.key, name: name, contentType: contentType,
-                sizeBytes: data.count, parentPath: parentPath
-            )
+            try await client.upload(data, name: name, parentPath: parentPath)
         }
     }
 
-    /// Same dance, but streamed from disk and optionally carrying a
-    /// web-preview companion for the `thumb/<key>` slot. Internal so the
-    /// drag-and-drop uploader shares the exact replace semantics.
+    /// Same, but streamed from disk and optionally carrying a web-preview
+    /// companion for the `thumb/<key>` slot. Internal so the drag-and-drop
+    /// uploader shares the exact replace semantics.
     static func uploadFile(
         client: CloudClient,
         name: String,
-        contentType: String,
         fileURL: URL,
-        sizeBytes: Int,
         parentPath: String,
         replacingID: Int64?,
-        thumbnail: (data: Data, contentType: String)?
+        thumbnail: Data?
     ) async throws -> RemoteFile {
         try await replacing(client: client, name: name, parentPath: parentPath, replacingID: replacingID) {
-            let ticket = try await client.requestUpload(
-                name: name, contentType: contentType, sizeBytes: sizeBytes, parentPath: parentPath,
-                thumbnail: thumbnail.map { (sizeBytes: $0.data.count, contentType: $0.contentType) }
-            )
-            if let thumbnail, let thumbURL = ticket.thumbnailUrl {
-                try await client.putPresigned(thumbURL, data: thumbnail.data, contentType: thumbnail.contentType)
-            }
-            try await client.putPresignedFile(ticket.url, fileURL: fileURL, contentType: contentType)
-            return try await client.commitFile(
-                key: ticket.key, name: name, contentType: contentType,
-                sizeBytes: sizeBytes, parentPath: parentPath
-            )
+            try await client.upload(fileAt: fileURL, name: name, parentPath: parentPath, thumbnail: thumbnail)
         }
     }
 
@@ -551,6 +548,7 @@ public actor CloudSyncEngine {
     /// backend later stops normalizing (plan W2).
     private func resolveFolder(name: String, requestedPath: String, parentActual: String) async throws -> String {
         if let cached = resolvedFolders[requestedPath] { return cached }
+        guard !parentActual.isEmpty || name != SyncManifest.remoteRootFolder else { throw CloudError.reservedName(name) }
         var actual = try await client.createFolder(name: name, parentPath: parentActual)
         if actual == nil {
             let listing = try await client.list(path: parentActual)
@@ -592,10 +590,6 @@ public actor CloudSyncEngine {
 
     private static func shard(of assetID: Int64) -> String {
         String(format: "%02x", assetID % 256)
-    }
-
-    private static func mimeType(forExtension ext: String) -> String {
-        UTType(filenameExtension: ext.lowercased())?.preferredMIMEType ?? "application/octet-stream"
     }
 
     /// 512px JPEG re-encode of any local image (HEIC thumb or original) —

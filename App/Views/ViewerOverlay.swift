@@ -160,9 +160,8 @@ struct ViewerOverlay: View {
         guard let stub else { return }
         switch stub.kind {
         case .video:
-            // Cloud sessions stream off a presigned URL; local plays the file.
-            if let url = await session.viewerVideoURL(for: stub) {
-                player = AVPlayer(url: url)
+            if let item = await session.viewerVideoItem(for: stub) {
+                player = AVPlayer(playerItem: item)
             }
         case .photo:
             // Cloud sessions download the original once into the cache;

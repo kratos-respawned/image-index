@@ -10,9 +10,13 @@ func usage() -> Never {
 
            cloud commands (server via IMAGEINDEX_SERVER, default http://localhost:8787;
            session cookie is kept by the URL session across invocations of the same process only,
-           so login is combined with the action):
+           so login is combined with the action; sync, libs and pull also need the account's
+           recovery key in IMAGEINDEX_RECOVERY_KEY):
            imageindex-cli cloud signup <name> <email> <password>
-           imageindex-cli cloud sync <folder> <email> <password>     push index+thumbs to the drive
+           imageindex-cli cloud sync <folder> <email> <password> [--replace-unencrypted]
+                                                                     push index+thumbs to the drive;
+                                                                     --replace-unencrypted agrees to delete a copy
+                                                                     uploaded before encryption and upload it again
            imageindex-cli cloud libs <email> <password>              list remote libraries
            imageindex-cli cloud pull <libraryID> <dest> <email> <password>  materialize into <dest>
     """)
@@ -114,6 +118,16 @@ case "cloud":
     func signIn(_ email: String, _ password: String) async throws {
         let user = try await client.signIn(email: email, password: password)
         print("signed in as \(user.email)")
+        guard let text = ProcessInfo.processInfo.environment["IMAGEINDEX_RECOVERY_KEY"] else {
+            print("error: set IMAGEINDEX_RECOVERY_KEY to this account's recovery key")
+            exit(64)
+        }
+        let crypto = CloudCrypto(masterKey: try CloudCrypto.masterKey(fromRecoveryKey: text))
+        guard let check = try await client.keyCheck(), crypto.verifies(check) else {
+            print("error: that recovery key does not match this account")
+            exit(65)
+        }
+        client.unlock(with: crypto)
     }
 
     switch arguments[2] {
@@ -123,8 +137,16 @@ case "cloud":
         print("account created — verify the email sent to \(arguments[4]), then sign in")
 
     case "sync":
-        guard arguments.count == 6 else { usage() }
+        let replacingUnencryptedCopy = arguments.last == "--replace-unencrypted"
+        guard arguments.count == (replacingUnencryptedCopy ? 7 : 6) else { usage() }
         let (root, db) = try openLibrary(arguments[3])
+        if CloudSyncState.hasUnencryptedCopy(indexDirectory: db.indexDirectory), !replacingUnencryptedCopy {
+            print("""
+            error: this library was uploaded without encryption. Rerun with --replace-unencrypted to delete
+            the unencrypted copy from the server and upload it again encrypted (the originals stay here).
+            """)
+            exit(65)
+        }
         try await signIn(arguments[4], arguments[5])
         let rootID = try db.ensureRoot(pathHint: root.path)
         let engine = CloudSyncEngine(
@@ -143,9 +165,12 @@ case "cloud":
                 fflush(stdout)
             }
         }
-        try await engine.sync()
+        try await engine.sync(replacingUnencryptedCopy: replacingUnencryptedCopy)
         progressTask.cancel()
         print("\nsynced")
+        for name in await engine.progressUpdates().first(where: { _ in true })?.skippedNames ?? [] {
+            print("skipped, name too long to encrypt: \(name)")
+        }
 
     case "libs":
         guard arguments.count == 5 else { usage() }

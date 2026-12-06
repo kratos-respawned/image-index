@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// A library some machine has pushed to the cloud drive: its folder plus
 /// the manifest describing the uploaded snapshot.
@@ -59,9 +58,11 @@ public actor CloudLibraryStore {
         guard let entry = listing.items.first(where: { $0.name == SyncManifest.fileName }) else {
             throw CloudError.invalidResponse("no \(SyncManifest.fileName) in \(path)")
         }
-        let url = try await client.downloadURL(forID: entry.id)
-        let data = try await client.fetch(url)
-        return try JSONDecoder().decode(SyncManifest.self, from: data)
+        let manifest = try JSONDecoder().decode(SyncManifest.self, from: try await client.data(forID: entry.id))
+        guard manifest.filesFolder?.hasPrefix(".") != true else {
+            throw CloudError.invalidResponse("library files folder “\(manifest.filesFolder ?? "")” is in the hidden namespace")
+        }
+        return manifest
     }
 
     // MARK: Materialize (merkle-gated download)
@@ -73,7 +74,9 @@ public actor CloudLibraryStore {
         _ library: RemoteLibrary,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws -> URL {
-        let libDir = cacheRoot.appending(path: library.manifest.libraryID, directoryHint: .isDirectory)
+        let libraryID = library.manifest.libraryID
+        guard !libraryID.contains("/"), let libDir = location(of: libraryID, inside: cacheRoot)
+        else { throw CloudError.invalidResponse("library ID “\(libraryID)” is not a plain folder name") }
         let indexDir = libDir.appending(path: LibraryDatabase.indexDirectoryName, directoryHint: .isDirectory)
         let dbURL = indexDir.appending(path: SyncManifest.indexFileName)
         let cachedManifestURL = libDir.appending(path: SyncManifest.fileName)
@@ -92,11 +95,11 @@ public actor CloudLibraryStore {
         guard let entry = listing.items.first(where: { $0.name == SyncManifest.indexFileName }) else {
             throw CloudError.invalidResponse("library has no \(SyncManifest.indexFileName)")
         }
-        let url = try await client.downloadURL(forID: entry.id)
-        let data = try await client.fetch(url)
+        let downloaded = fm.temporaryDirectory.appending(path: "imageindex-index-\(UUID().uuidString).db")
+        defer { try? fm.removeItem(at: downloaded) }
+        try await client.download(id: entry.id, expectedKey: nil, to: downloaded)
 
-        let hash = SyncManifest.sha256(of: data)
-        guard hash == library.manifest.indexDBHash else {
+        guard try SyncManifest.sha256(ofFileAt: downloaded) == library.manifest.indexDBHash else {
             throw CloudError.invalidResponse("index.db hash mismatch — sync in progress? try again")
         }
 
@@ -105,7 +108,7 @@ public actor CloudLibraryStore {
         for suffix in ["", "-wal", "-shm"] {
             try? fm.removeItem(at: indexDir.appending(path: SyncManifest.indexFileName + suffix))
         }
-        try data.write(to: dbURL, options: .atomic)
+        try fm.moveItem(at: downloaded, to: dbURL)
         try JSONEncoder().encode(library.manifest).write(to: cachedManifestURL, options: .atomic)
         onStatus?("Library ready")
         return libDir
@@ -124,10 +127,12 @@ public actor CloudLibraryStore {
     }
 }
 
-extension SyncManifest {
-    static func sha256(of data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
+/// `relativePath` under `root`, or nil when it resolves outside it: paths
+/// come from the server and a downloaded database, so they are untrusted.
+func location(of relativePath: String, inside root: URL) -> URL? {
+    let rootPath = root.standardizedFileURL.path
+    let target = root.appending(path: relativePath).standardizedFileURL
+    return target.path.hasPrefix(rootPath.hasSuffix("/") ? rootPath : rootPath + "/") ? target : nil
 }
 
 /// Fetches missing thumbnails from the cloud drive on demand. The manifest
@@ -148,11 +153,8 @@ public actor CloudThumbnailSource: RemoteThumbnailSource {
     }
 
     public func thumbnailData(assetID: Int64) async -> Data? {
-        guard let remoteID = await remoteID(for: assetID),
-              let url = try? await client.downloadURL(forID: remoteID),
-              let data = try? await client.fetch(url)
-        else { return nil }
-        return data
+        guard let remoteID = await remoteID(for: assetID) else { return nil }
+        return try? await client.data(forID: remoteID)
     }
 
     private func remoteID(for assetID: Int64) async -> Int64? {
@@ -177,9 +179,10 @@ public protocol RemoteThumbnailSource: Sendable {
 }
 
 /// Full-resolution originals for cloud-browse sessions, resolved through
-/// the manifest's assetID → drive-file map. Photos are downloaded once
-/// into the cache at their library-relative path (so every existing decode
-/// path works untouched); videos can stream straight off a presigned URL.
+/// the manifest's assetID → drive-file map. Photos are downloaded and
+/// decrypted once into the cache at their library-relative path, so every
+/// existing decode path works untouched; videos are read by range while
+/// they play.
 public actor RemoteOriginalSource {
     private let client: CloudClient
     private let refs: [String: RemoteObjectRef]
@@ -193,16 +196,15 @@ public actor RemoteOriginalSource {
     /// Whether this library was synced with originals at all.
     public var hasOriginals: Bool { !refs.isEmpty }
 
-    /// Short-lived presigned URL for streaming (video playback).
-    public func presignedURL(forAssetID assetID: Int64) async -> URL? {
+    public func rangeReader(forAssetID assetID: Int64) -> EncryptedRangeReader? {
         guard let ref = refs["\(assetID)"] else { return nil }
-        return try? await client.downloadURL(forID: ref.id)
+        return EncryptedRangeReader(client: client, id: ref.id, expectedKey: ref.key)
     }
 
     /// Download-once materialization into `<root>/<relPath>`. Concurrent
     /// requests for the same asset share one download.
     public func materialize(assetID: Int64, relPath: String, into root: URL) async -> URL? {
-        let destination = root.appending(path: relPath)
+        guard let destination = location(of: relPath, inside: root) else { return nil }
         if FileManager.default.fileExists(atPath: destination.path) {
             return destination
         }
@@ -212,9 +214,7 @@ public actor RemoteOriginalSource {
         guard let ref = refs["\(assetID)"] else { return nil }
         let client = self.client
         let task = Task { () -> URL? in
-            guard let url = try? await client.downloadURL(forID: ref.id),
-                  (try? await client.download(url, to: destination)) != nil
-            else { return nil }
+            guard (try? await client.download(id: ref.id, expectedKey: ref.key, to: destination)) != nil else { return nil }
             return destination
         }
         inFlight[assetID] = task

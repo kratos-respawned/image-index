@@ -319,7 +319,7 @@ public actor CloudDropUploadEngine {
 
         let (planned, refused) = DropImportPlan.make(items: items, excludingSubtreesOf: nil)
         let allFiles = planned.flatMap(\.files)
-        var files = allFiles.filter { !$0.isPackage }
+        var files = allFiles.filter { !$0.isPackage && CloudCrypto.namesFit($0.relPath) }
         files.sort { $0.sizeBytes < $1.sizeBytes } // quick wins first
         progress.filesTotal = files.count
         progress.skipped = refused + (allFiles.count - files.count)
@@ -378,6 +378,7 @@ public actor CloudDropUploadEngine {
     /// exists" the parent listing — matched by display name — is.
     private func resolveFolder(name: String, cacheKey: String, parentActual: String) async throws -> String {
         if let cached = resolvedFolders[cacheKey] { return cached }
+        guard !parentActual.isEmpty || name != SyncManifest.remoteRootFolder else { throw CloudError.reservedName(name) }
         var actual = try await client.createFolder(name: name, parentPath: parentActual)
         if actual == nil {
             let listing = try await client.list(path: parentActual)
@@ -407,17 +408,13 @@ public actor CloudDropUploadEngine {
                         let type = UTType(filenameExtension: file.source.pathExtension.lowercased())
                         // JPEG companion so the web drive shows a preview
                         // (mirrors what a full sync uploads for each image).
-                        let companion: (data: Data, contentType: String)? =
-                            type?.conforms(to: .image) == true
-                                ? CloudSyncEngine.jpegPreview(fromImageAt: file.source)
-                                    .map { (data: $0, contentType: "image/jpeg") }
-                                : nil
+                        let companion = type?.conforms(to: .image) == true
+                            ? CloudSyncEngine.jpegPreview(fromImageAt: file.source)
+                            : nil
                         _ = try await CloudSyncEngine.uploadFile(
                             client: client,
                             name: file.source.lastPathComponent,
-                            contentType: type?.preferredMIMEType ?? "application/octet-stream",
                             fileURL: file.source,
-                            sizeBytes: Int(file.sizeBytes),
                             parentPath: parent,
                             replacingID: nil,
                             thumbnail: companion

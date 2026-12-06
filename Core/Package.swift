@@ -23,6 +23,10 @@ let package = Package(
             ]
         ),
         .executableTarget(name: "imageindex-cli", dependencies: ["ImageIndexCore"]),
-        .testTarget(name: "ImageIndexCoreTests", dependencies: ["ImageIndexCore"]),
+        .testTarget(
+            name: "ImageIndexCoreTests",
+            dependencies: ["ImageIndexCore"],
+            resources: [.copy("Resources/e2e-vectors.json")]
+        ),
     ]
 )

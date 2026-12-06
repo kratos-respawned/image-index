@@ -39,6 +39,21 @@ struct SettingsView: View {
                         }
                         ProgressView(value: Double(used), total: Double(allocated))
                     }
+                    if model.cloud.keyState != .ready {
+                        CloudKeyPane()
+                    } else if let recoveryKey = model.cloud.revealedRecoveryKey {
+                        LabeledContent("Recovery key") {
+                            RecoveryKeyView(recoveryKey: recoveryKey)
+                        }
+                    } else {
+                        Button("Show Recovery Key") {
+                            Task { await model.cloud.revealRecoveryKey() }
+                        }
+                        .help("Asks for your Mac password or Touch ID first")
+                        if let error = model.cloud.errorMessage {
+                            Text(error).font(.caption).foregroundStyle(.red)
+                        }
+                    }
                     Button("Sign Out", role: .destructive) {
                         Task { await model.cloud.signOut() }
                     }
@@ -49,6 +64,7 @@ struct SettingsView: View {
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear { serverURLDraft = model.cloud.serverURLString }
+        .onDisappear { model.cloud.revealedRecoveryKey = nil }
     }
 
     private static func kb(_ kilobytes: Int) -> String {

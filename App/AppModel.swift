@@ -125,8 +125,8 @@ final class AppModel {
             cloud.errorMessage = "Folder names can't contain “/” or start with “.”"
             return
         }
-        guard let client = cloud.client, cloud.isSignedIn else {
-            cloud.errorMessage = "Sign in first to create a cloud folder."
+        guard let client = cloud.client, cloud.isReady else {
+            cloud.errorMessage = "Sign in and enter your recovery key first to create a cloud folder."
             return
         }
         creatingDirectFolder = true
@@ -178,6 +178,10 @@ final class AppModel {
     /// with the regular session machinery.
     func openCloudLibrary(_ library: RemoteLibrary) {
         guard !openingCloudLibrary else { return }
+        guard cloud.isReady else {
+            lastError = CloudError.locked.localizedDescription
+            return
+        }
         openingCloudLibrary = true
         Task {
             defer { openingCloudLibrary = false }

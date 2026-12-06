@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import SwiftUI
 import ImageIndexCore
 
@@ -90,23 +91,31 @@ final class LibrarySession {
 
     private var originalSource: RemoteOriginalSource?
 
-    /// Where the viewer should decode this photo from: the local file when
-    /// present, else (cloud sessions) a one-time download into the cache.
+    /// Where the viewer should decode this photo from: the local file, or
+    /// in cloud sessions a one-time download and decrypt into the cache.
     func viewerPhotoURL(for stub: AssetStub) async -> URL? {
+        if let originalSource {
+            return await originalSource.materialize(assetID: stub.id, relPath: stub.relPath, into: root)
+        }
         let local = root.appending(path: stub.relPath)
-        if FileManager.default.fileExists(atPath: local.path) { return local }
-        guard let originalSource else { return nil }
-        return await originalSource.materialize(assetID: stub.id, relPath: stub.relPath, into: root)
+        return FileManager.default.fileExists(atPath: local.path) ? local : nil
     }
 
-    /// Videos stream straight off a presigned URL in cloud sessions rather
-    /// than downloading first.
-    func viewerVideoURL(for stub: AssetStub) async -> URL? {
-        let local = root.appending(path: stub.relPath)
-        if FileManager.default.fileExists(atPath: local.path) { return local }
-        guard let originalSource else { return nil }
-        return await originalSource.presignedURL(forAssetID: stub.id)
+    /// Cloud videos are encrypted, so they play through a loader that
+    /// fetches and decrypts only the byte ranges the player asks for.
+    func viewerVideoItem(for stub: AssetStub) async -> AVPlayerItem? {
+        guard let originalSource else {
+            let local = root.appending(path: stub.relPath)
+            return FileManager.default.fileExists(atPath: local.path) ? AVPlayerItem(url: local) : nil
+        }
+        guard let reader = await originalSource.rangeReader(forAssetID: stub.id) else { return nil }
+        let loader = EncryptedVideoLoader(reader: reader, fileExtension: (stub.relPath as NSString).pathExtension)
+        videoLoader = loader
+        return AVPlayerItem(asset: loader.asset)
     }
+
+    /// The resource loader only holds its delegate weakly.
+    private var videoLoader: EncryptedVideoLoader?
 
     func start() {
         guard !started else { return }
@@ -205,7 +214,11 @@ final class LibrarySession {
     /// Push this local library's thumbnails + index snapshot + manifest to
     /// the signed-in cloud drive. A fresh engine per run reloads the ledger
     /// from disk, so repeat pushes only upload what changed.
-    func syncToCloud(client: CloudClient) {
+    var hasUnencryptedCloudCopy: Bool {
+        CloudSyncState.hasUnencryptedCopy(indexDirectory: db.indexDirectory)
+    }
+
+    func syncToCloud(client: CloudClient, replacingUnencryptedCopy: Bool = false) {
         guard case .local = source, !isSyncing else { return }
         let engine = CloudSyncEngine(
             client: client, db: db, root: root, rootID: rootID,
@@ -219,7 +232,7 @@ final class LibrarySession {
             }
         }
         syncTask = Task {
-            try? await engine.sync()
+            try? await engine.sync(replacingUnencryptedCopy: replacingUnencryptedCopy)
         }
     }
 

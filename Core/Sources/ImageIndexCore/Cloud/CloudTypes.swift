@@ -53,12 +53,20 @@ public struct UploadTicket: Codable, Sendable {
 public enum CloudError: Error, LocalizedError, Sendable, Equatable {
     case http(status: Int, message: String)
     case notSignedIn
+    case locked
+    case unencrypted
+    case unencryptedCopy
+    case reservedName(String)
     case invalidResponse(String)
 
     public var errorDescription: String? {
         switch self {
         case .http(let status, let message): "\(message) (HTTP \(status))"
         case .notSignedIn: "Not signed in."
+        case .locked: "Cloud files are encrypted and this Mac doesn't have your key yet. Enter your recovery key in the Cloud pane on the Welcome screen or in Settings."
+        case .unencrypted: "This library was synced before encryption. Sync it again from its Mac."
+        case .unencryptedCopy: "This library was uploaded without encryption. Use Sync to Cloud and confirm replacing the unencrypted copy."
+        case .reservedName(let name): "“\(name)” is reserved for the app's own cloud data. Rename the folder to sync it."
         case .invalidResponse(let what): "Unexpected server response: \(what)"
         }
     }

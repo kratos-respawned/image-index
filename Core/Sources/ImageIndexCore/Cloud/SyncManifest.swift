@@ -104,6 +104,8 @@ public struct CloudSyncState: Codable, Sendable {
     public var manifestRemoteID: Int64?
     public var indexDBRemoteID: Int64?
     public var lastIndexDBHash: String?
+    /// Set once everything this ledger points at was uploaded encrypted.
+    public var remoteEncrypted: Bool?
 
     public static let fileName = "cloud-sync.json"
 
@@ -111,6 +113,7 @@ public struct CloudSyncState: Codable, Sendable {
         self.libraryID = libraryID
         self.libraryName = libraryName
         self.thumbs = [:]
+        self.remoteEncrypted = true
     }
 
     /// Forget everything we believe about the remote (it was wiped or
@@ -131,6 +134,11 @@ public struct CloudSyncState: Codable, Sendable {
         if let existing = load(indexDirectory: indexDirectory) { return existing }
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return CloudSyncState(libraryID: id, libraryName: libraryName)
+    }
+
+    /// A ledger from before encryption: its remote copy is plaintext.
+    public static func hasUnencryptedCopy(indexDirectory: URL) -> Bool {
+        load(indexDirectory: indexDirectory).map { $0.remoteEncrypted != true } ?? false
     }
 
     public static func load(indexDirectory: URL) -> CloudSyncState? {

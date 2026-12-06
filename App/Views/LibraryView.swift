@@ -15,6 +15,7 @@ struct LibraryView: View {
     @State private var selection: SidebarItem? = .photos
     @State private var showInspector = false
     @State private var dropTargeted = false
+    @State private var confirmingUnencryptedReplace = false
 
     private var isCloudSession: Bool {
         if case .cloud = session.source { return true }
@@ -199,16 +200,27 @@ struct LibraryView: View {
                     .disabled(![.done, .failed, .idle].contains(session.progress.phase))
 
                     Button {
-                        if let client = model.cloud.client {
+                        if session.hasUnencryptedCloudCopy {
+                            confirmingUnencryptedReplace = true
+                        } else if model.cloud.isReady, let client = model.cloud.client {
                             session.syncToCloud(client: client)
                         }
                     } label: {
                         Label("Sync to Cloud", systemImage: "icloud.and.arrow.up")
                     }
-                    .disabled(!model.cloud.isSignedIn || session.isSyncing)
-                    .help(model.cloud.isSignedIn
-                          ? "Upload this library's index and thumbnails to your cloud drive"
-                          : "Sign in (Welcome screen or Settings) to sync this library")
+                    .disabled(!model.cloud.isReady || session.isSyncing)
+                    .help(model.cloud.isReady
+                          ? "Encrypt and upload this library's index and thumbnails to your cloud drive"
+                          : "Sign in and enter your recovery key (Welcome screen or Settings) to sync this library")
+                    .confirmationDialog("Replace the unencrypted cloud copy?", isPresented: $confirmingUnencryptedReplace) {
+                        Button("Delete and Upload Encrypted", role: .destructive) {
+                            if model.cloud.isReady, let client = model.cloud.client {
+                                session.syncToCloud(client: client, replacingUnencryptedCopy: true)
+                            }
+                        }
+                    } message: {
+                        Text("This library was uploaded without encryption. Continuing deletes the unencrypted copy from the server and uploads it again encrypted. The originals stay on this Mac.")
+                    }
 
                 case .cloud:
                     Button {
@@ -251,8 +263,8 @@ struct LibraryView: View {
         case .local:
             session.importDropped(fileURLs, move: NSEvent.modifierFlags.contains(.option))
         case .cloud:
-            guard let client = model.cloud.client, model.cloud.isSignedIn else {
-                model.lastError = "Sign in to your cloud drive (Settings) to upload dropped files."
+            guard let client = model.cloud.client, model.cloud.isReady else {
+                model.lastError = "Sign in to your cloud drive and enter your recovery key (Settings) to upload dropped files."
                 return false
             }
             session.uploadDropped(fileURLs, client: client)
