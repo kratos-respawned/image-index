@@ -3,7 +3,7 @@ import ImageIndexCore
 
 func usage() -> Never {
     print("""
-    usage: imageindex-cli index <folder>             scan, read metadata, embed for search
+    usage: imageindex-cli index <folder> [--sounds]  scan, read metadata, embed for search
            imageindex-cli search <folder> <query…>   semantic search ("blue sky yellow flowers")
            imageindex-cli stats <folder>             print index statistics
            imageindex-cli models                     download/verify the search models
@@ -43,10 +43,13 @@ case "models":
     print("models ready at \(store.directory.path)")
 
 case "index":
-    guard arguments.count == 3 else { usage() }
+    guard arguments.count >= 3 else { usage() }
     let (root, db) = try openLibrary(arguments[2])
     let rootID = try db.ensureRoot(pathHint: root.path)
     let indexer = Indexer(db: db, root: root, rootID: rootID)
+    var options = IndexOptions()
+    options.recognizesSounds = arguments.contains("--sounds")
+    await indexer.setOptions(options)
 
     let store = try ModelStore()
     do {
@@ -56,10 +59,15 @@ case "index":
         print("warning: search models unavailable (\(error.localizedDescription)) — indexing without embeddings")
     }
 
+    let faceStore = FaceModelStore()
+    if faceStore.isAvailable {
+        await indexer.setFaceEncoder(try await faceStore.loadEncoder())
+    }
+
     let started = Date()
     let progressTask = Task {
         for await p in await indexer.progressUpdates() {
-            let line = "\(p.phase.rawValue)  files=\(p.discovered)  metadata=\(p.metaDone)/\(p.metaTotal)  embed=\(p.embedDone)/\(p.embedTotal)"
+            let line = "\(p.phase.rawValue)  files=\(p.discovered)  metadata=\(p.metaDone)/\(p.metaTotal)  embed=\(p.embedDone)/\(p.embedTotal)  video=\(p.videoDone)/\(p.videoTotal)"
             print("\r\(line)        ", terminator: "")
             fflush(stdout)
         }
@@ -93,7 +101,8 @@ case "search":
     let stubsByID = Dictionary(uniqueKeysWithValues: stubs.map { ($0.id, $0) })
     for hit in response.hits {
         let path = stubsByID[hit.assetID]?.relPath ?? "asset #\(hit.assetID)"
-        print(String(format: "  %.4f  %@", hit.score, path))
+        let time = hit.time.map { String(format: "  @%.1fs", $0) } ?? ""
+        print(String(format: "  %.4f  %@%@", hit.score, path, time))
     }
 
 case "stats":

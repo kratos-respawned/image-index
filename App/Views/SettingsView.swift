@@ -9,6 +9,8 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            IndexingSettings()
+
             Section("Cloud Drive") {
                 TextField("Server URL", text: $serverURLDraft, prompt: Text(CloudAccountModel.defaultServerURL))
                     .onSubmit { model.cloud.applyServerURL(serverURLDraft) }

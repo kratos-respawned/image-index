@@ -35,13 +35,13 @@ sha256-pinned, cached forever in Application Support).
 
 ### Face model (People feature, one-time)
 
-Apple ships no public face-identity model, so it's converted locally from
-facenet-pytorch (MIT):
+Apple ships no public face-identity model, so stock SFace from the OpenCV Zoo
+(Apache-2.0) is converted locally:
 
 ```bash
-python3 -m venv /tmp/facevenv
-/tmp/facevenv/bin/pip install torch facenet-pytorch coremltools
-/tmp/facevenv/bin/python tools/convert_face_model.py
+python3.9 -m venv /tmp/facevenv
+/tmp/facevenv/bin/pip install torch coremltools onnx onnx2torch onnxruntime
+/tmp/facevenv/bin/python tools/convert_sface_model.py face_recognition_sface_2021dec.onnx
 ```
 
 The next index run (⌘R in the app) picks it up and People appears.
@@ -77,7 +77,7 @@ xcrun stapler staple build/release/Build/Products/Release/ImageIndex.app
 ## License notes
 
 - MobileCLIP weights: Apple ML research license (via `apple/coreml-mobileclip`)
-- Face embedder: facenet-pytorch InceptionResnetV1/VGGFace2, MIT
+- Face embedder: OpenCV Zoo SFace, Apache-2.0
 - CLIP BPE merges: OpenAI CLIP, MIT · Cities data: GeoNames (CC-BY)
 
 Personal-use friendly; review the above before any commercial distribution.

@@ -118,6 +118,8 @@ public struct ClusterSummary: Sendable, Identifiable, Equatable {
     public let coverRelPath: String
     /// Cover face rect, normalized, top-left origin.
     public let coverRect: CGRect
+    /// Seconds into the video when the cover face comes from one.
+    public let coverTime: Double?
 }
 
 public struct UnassignedFace: Sendable {
@@ -133,6 +135,7 @@ public struct MLResult: Sendable {
     public var tags: [TagScore] = []
     public var aesthetic: Float?
     public var isUtility: Bool = false
+    public var mayHaveText: Bool = true
 
     public init(assetID: Int64) {
         self.assetID = assetID
@@ -177,6 +180,20 @@ public struct AssetDetail: Sendable, Equatable {
     public let ocrText: String?
     public let kind: AssetKind
     public let duration: Double?
+}
+
+public struct PendingVideo: Sendable {
+    public let id: Int64
+    public let relPath: String
+    public let needsSegments: Bool
+    public let needsFaces: Bool
+}
+
+public struct VideoFaceRow: Sendable {
+    public let rect: CGRect
+    public let quality: Float
+    public let embedding: Data
+    public let time: Double
 }
 
 public struct GeoPendingAsset: Sendable {

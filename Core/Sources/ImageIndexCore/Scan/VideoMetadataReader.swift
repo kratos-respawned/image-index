@@ -4,7 +4,7 @@ import CoreGraphics
 
 /// Video metadata via AVFoundation: creation date, GPS (ISO 6709), duration,
 /// orientation-corrected dimensions, plus the same content hash photos get.
-/// Videos join the timeline/places through this; they never enter ML passes.
+/// Videos join the timeline/places through this; the video pass analyses their frames.
 public enum VideoMetadataReader {
     public static func read(assetID: Int64, fileURL: URL) async -> MetadataUpdate {
         var update = MetadataUpdate(assetID: assetID)
@@ -79,5 +79,14 @@ public enum VideoThumbnailer {
             return result.image
         }
         return (try? await generator.image(at: .zero))?.image
+    }
+
+    public static func frame(url: URL, at seconds: Double, maxPixel: CGFloat) async -> CGImage? {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
     }
 }

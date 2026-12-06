@@ -12,6 +12,9 @@ private final class FakeDrive: @unchecked Sendable {
     private var urlGeneration = 1
     private var rejectUploads = false
     private var holdUploads = false
+    private var parts: [Int: Data] = [:]
+    private var multipartSize = 0
+    private var partsToFailOnce: Set<Int> = []
     private(set) var server: TestHTTPServer!
 
     init() throws {
@@ -30,6 +33,7 @@ private final class FakeDrive: @unchecked Sendable {
     func expireURLs() { lock.withLock { urlGeneration += 1 } }
     func rejectUploadsEarly() { lock.withLock { rejectUploads = true } }
     func holdUploadsForever() { lock.withLock { holdUploads = true } }
+    func failFirstAttempt(ofPart number: Int) { lock.withLock { _ = partsToFailOnce.insert(number) } }
 
     func requests(_ path: String) -> [TestHTTPServer.Request] {
         server.requests.filter { $0.path == path }
@@ -43,6 +47,27 @@ private final class FakeDrive: @unchecked Sendable {
         case ("PUT", "/r2/object"):
             blob = request.body
             return .init(status: 200)
+        case ("POST", "/api/files/multipart"):
+            let fields = try! JSONSerialization.jsonObject(with: request.body) as! [String: Any]
+            multipartSize = fields["size"] as! Int
+            let partSize = max(16 * 1024 * 1024, (multipartSize + 9_999) / 10_000)
+            return json(["key": objectKey, "partSize": partSize, "partCount": (multipartSize + partSize - 1) / partSize])
+        case ("POST", "/api/files/multipart/\(objectKey)/part-urls"):
+            let fields = try! JSONSerialization.jsonObject(with: request.body) as! [String: Any]
+            let numbers = fields["partNumbers"] as! [Int]
+            return json(["urls": numbers.map { ["partNumber": $0, "url": "http://127.0.0.1:\(server.port)/r2/part?n=\($0)"] }])
+        case ("PUT", "/r2/part"):
+            let number = Int(request.target.split(separator: "=").last!)!
+            if partsToFailOnce.remove(number) != nil {
+                return .init(status: 500)
+            }
+            parts[number] = request.body
+            return .init(status: 200, headers: ["ETag": "\"etag-\(number)\""])
+        case ("POST", "/api/files/multipart/\(objectKey)/complete"):
+            let fields = try! JSONSerialization.jsonObject(with: request.body) as! [String: Any]
+            let numbers = (fields["parts"] as! [[String: Any]]).map { $0["partNumber"] as! Int }
+            blob = numbers.reduce(into: Data()) { $0 += parts[$1]! }
+            return blob.count == multipartSize ? json(["key": objectKey]) : .init(status: 400)
         case ("POST", "/api/files"):
             return json(["id": 9, "name": "x", "path": "x", "key": objectKey, "size": 1, "contentType": "application/octet-stream"])
         case ("GET", "/api/files/9"):
@@ -121,6 +146,36 @@ private final class FakeDrive: @unchecked Sendable {
         try await Task.sleep(for: .milliseconds(300))
         upload.cancel()
         await #expect(throws: (any Error).self) { try await upload.value }
+    }
+
+    @Test func largeFilesGoUpAsEncryptedPartsThatRetryWithTheSameBytes() async throws {
+        let drive = try FakeDrive()
+        drive.failFirstAttempt(ofPart: 3)
+        let dir = try makeScratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "long.mov")
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: file)
+        let block = pattern(CloudCrypto.chunkSize - 1)
+        for _ in 0..<102 { try writer.write(contentsOf: block) }
+        try writer.close()
+
+        _ = try await client(for: drive).upload(fileAt: file, name: "long.mov", parentPath: "", thumbnail: nil)
+
+        let start = try #require(drive.requests("/api/files/multipart").first)
+        let fields = try #require(try JSONSerialization.jsonObject(with: start.body) as? [String: Any])
+        #expect(fields["size"] as? Int == CloudCrypto.encryptedSize(plaintextSize: 102 * block.count))
+        #expect(fields["contentType"] as? String == "application/octet-stream")
+        #expect(fields["name"] as? String != "long.mov")
+        #expect(drive.requests("/r2/part").count == 8)
+        #expect(drive.requests("/r2/object").isEmpty)
+
+        let commit = try #require(drive.requests("/api/files").first)
+        let committed = try #require(try JSONSerialization.jsonObject(with: commit.body) as? [String: Any])
+        #expect(committed["enc"] as? Int == 1)
+        let destination = dir.appending(path: "back.mov")
+        try await client(for: drive).download(id: 9, expectedKey: drive.objectKey, to: destination)
+        #expect(sha256(try Data(contentsOf: destination)) == sha256(try Data(contentsOf: file)))
     }
 
     @Test func downloadDecryptsAsItArrivesAndLeavesNothingOnFailure() async throws {

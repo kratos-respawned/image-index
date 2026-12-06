@@ -132,6 +132,12 @@ public final class CloudClient: Sendable {
         let crypto = try crypto()
         let plainSize = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let sealedSize = CloudCrypto.encryptedSize(plaintextSize: plainSize)
+        if sealedSize > Self.multipartThreshold {
+            return try await uploadInParts(
+                fileAt: fileURL, plaintextSize: plainSize, sealedSize: sealedSize, name: name,
+                parentPath: parentPath, thumbnail: thumbnail, crypto: crypto
+            )
+        }
         let ticket = try await requestUpload(
             name: name, sizeBytes: sealedSize, parentPath: parentPath,
             thumbnailBytes: thumbnail.map { CloudCrypto.encryptedSize(plaintextSize: $0.count) },
@@ -170,6 +176,130 @@ public final class CloudClient: Sendable {
             )
         )
         return try decode(UploadTicket.self, from: data)
+    }
+
+    private static let multipartThreshold = 100 * 1024 * 1024
+    private static let parallelParts = 4
+    private static let partAttempts = 3
+
+    /// Parts are byte slices of the encrypted blob, sealed from the file as
+    /// each is sent. The salt is fixed for the upload so a retried part has
+    /// the same bytes; nothing resumes across runs, a failed upload frees its parts.
+    private func uploadInParts(
+        fileAt fileURL: URL, plaintextSize: Int, sealedSize: Int, name: String, parentPath: String,
+        thumbnail: Data?, crypto: CloudCrypto
+    ) async throws -> RemoteFile {
+        let ticket = try await startMultipart(
+            name: name, sizeBytes: sealedSize, parentPath: parentPath,
+            thumbnailBytes: thumbnail.map { CloudCrypto.encryptedSize(plaintextSize: $0.count) },
+            crypto: crypto
+        )
+        do {
+            if let thumbnail, let thumbURL = ticket.thumbnailUrl {
+                try await putPresigned(thumbURL, data: crypto.encrypt(thumbnail, objectKey: "thumb/\(ticket.key)"))
+            }
+            let salt = CloudCrypto.randomSalt()
+            let parts = try await sendParts(of: sealedSize, ticket: ticket) { range in
+                try crypto.sealedSlice(range, ofFileAt: fileURL, plaintextSize: plaintextSize, objectKey: ticket.key, salt: salt)
+            }
+            try await completeMultipart(key: ticket.key, parts: parts)
+            return try await commitFile(key: ticket.key, name: name, sizeBytes: sealedSize, parentPath: parentPath, crypto: crypto)
+        } catch {
+            // detached so a cancelled sync still frees the parts it left behind
+            await Task.detached { [self] in try? await cancelUpload(key: ticket.key) }.value
+            throw error
+        }
+    }
+
+    private func sendParts(
+        of sealedSize: Int, ticket: MultipartTicket, part: @escaping @Sendable (Range<Int>) throws -> Data
+    ) async throws -> [UploadedPart] {
+        guard ticket.partSize > 0, ticket.partCount == (sealedSize + ticket.partSize - 1) / ticket.partSize else {
+            throw CloudError.invalidResponse("part layout does not match the upload size")
+        }
+        var parts: [UploadedPart] = []
+        for firstPart in stride(from: 1, through: ticket.partCount, by: Self.parallelParts) {
+            let partNumbers = Array(firstPart...min(firstPart + Self.parallelParts - 1, ticket.partCount))
+            let urls = try await partURLs(key: ticket.key, partNumbers: partNumbers)
+            try await withThrowingTaskGroup(of: UploadedPart.self) { group in
+                for partNumber in partNumbers {
+                    guard let url = urls[partNumber] else {
+                        throw CloudError.invalidResponse("no URL for part \(partNumber)")
+                    }
+                    let start = (partNumber - 1) * ticket.partSize
+                    let range = start..<min(start + ticket.partSize, sealedSize)
+                    group.addTask {
+                        UploadedPart(partNumber: partNumber, etag: try await self.sendPart(url: url, bytes: part(range)))
+                    }
+                }
+                for try await part in group { parts.append(part) }
+            }
+        }
+        return parts.sorted { $0.partNumber < $1.partNumber }
+    }
+
+    private func sendPart(url: String, bytes: Data) async throws -> String {
+        var attempt = 1
+        while true {
+            do {
+                return try await putPart(url, data: bytes)
+            } catch {
+                if Task.isCancelled || attempt == Self.partAttempts { throw error }
+                attempt += 1
+            }
+        }
+    }
+
+    private func startMultipart(
+        name: String, sizeBytes: Int, parentPath: String, thumbnailBytes: Int?, crypto: CloudCrypto
+    ) async throws -> MultipartTicket {
+        struct ThumbSpec: Encodable {
+            let size: Int
+            let contentType: String
+        }
+        struct Body: Encodable {
+            let name, contentType: String
+            let size: Int
+            let parentPath: String
+            let thumbnail: ThumbSpec?
+        }
+        let data = try await send(
+            "POST", "api/files/multipart",
+            body: Body(
+                name: try remoteName(name, in: parentPath, crypto: crypto),
+                contentType: Self.sealedContentType, size: sizeBytes,
+                parentPath: try crypto.encryptPath(parentPath),
+                thumbnail: thumbnailBytes.map { ThumbSpec(size: $0, contentType: Self.sealedContentType) }
+            )
+        )
+        return try decode(MultipartTicket.self, from: data)
+    }
+
+    /// Asking for URLs also tells the server the upload is still alive, so
+    /// fetch them just before sending rather than all up front.
+    private func partURLs(key: String, partNumbers: [Int]) async throws -> [Int: String] {
+        struct Body: Encodable { let partNumbers: [Int] }
+        struct PartURL: Decodable {
+            let partNumber: Int
+            let url: String
+        }
+        struct Reply: Decodable { let urls: [PartURL] }
+        let data = try await send(
+            "POST", "api/files/multipart/\(key)/part-urls", body: Body(partNumbers: partNumbers)
+        )
+        let reply = try decode(Reply.self, from: data)
+        return Dictionary(reply.urls.map { ($0.partNumber, $0.url) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Joins the parts in R2. The file still needs `commitFile` to appear.
+    private func completeMultipart(key: String, parts: [UploadedPart]) async throws {
+        struct Body: Encodable { let parts: [UploadedPart] }
+        _ = try await send("POST", "api/files/multipart/\(key)/complete", body: Body(parts: parts))
+    }
+
+    /// Frees the quota and any parts already sent for an unfinished upload.
+    private func cancelUpload(key: String) async throws {
+        _ = try await send("DELETE", "api/files/upload-url/\(key)")
     }
 
     /// Makes the object visible after the presigned PUT.
@@ -352,6 +482,27 @@ public final class CloudClient: Sendable {
                 message: "storage upload failed: \(String(data: result.0.prefix(300), encoding: .utf8) ?? "")"
             )
         }
+    }
+
+    /// Sends one part of an encrypted blob and returns the ETag R2 gave it.
+    private func putPart(_ urlString: String, data: Data) async throws -> String {
+        guard let url = URL(string: urlString) else {
+            throw CloudError.invalidResponse("bad presigned URL")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        let (body, response) = try await session.upload(for: request, from: data)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw CloudError.http(
+                status: status,
+                message: "storage upload failed: \(String(data: body.prefix(300), encoding: .utf8) ?? "")"
+            )
+        }
+        guard let etag = http.value(forHTTPHeaderField: "ETag") else {
+            throw CloudError.invalidResponse("storage reply has no ETag")
+        }
+        return etag
     }
 
     private func fetch(_ url: URL) async throws -> Data {

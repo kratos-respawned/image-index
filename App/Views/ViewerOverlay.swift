@@ -161,7 +161,15 @@ struct ViewerOverlay: View {
         switch stub.kind {
         case .video:
             if let item = await session.viewerVideoItem(for: stub) {
-                player = AVPlayer(playerItem: item)
+                let opened = AVPlayer(playerItem: item)
+                if let time = session.searchModel.results?.first(where: { $0.id == stub.id })?.time {
+                    await opened.seek(
+                        to: CMTime(seconds: time, preferredTimescale: 600),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    )
+                }
+                player = opened
             }
         case .photo:
             // Cloud sessions download the original once into the cache;

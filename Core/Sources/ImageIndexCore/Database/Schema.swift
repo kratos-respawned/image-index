@@ -174,6 +174,55 @@ enum Schema {
                 """)
         }
 
+        migrator.registerMigration("v-ocr-accurate") { db in
+            try db.execute(sql: "UPDATE assets SET status_ocr = 0 WHERE kind = 0")
+        }
+
+        migrator.registerMigration("v-video-segments") { db in
+            try db.execute(sql: """
+                ALTER TABLE assets ADD COLUMN status_video INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE faces ADD COLUMN time REAL;
+
+                CREATE TABLE segments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                    start REAL NOT NULL,
+                    end REAL NOT NULL,
+                    clip BLOB NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    text TEXT
+                );
+
+                CREATE INDEX idx_segments_asset ON segments (asset_id);
+                """)
+        }
+
+        migrator.registerMigration("v-faces-sface") { db in
+            try db.execute(sql: """
+                CREATE TABLE named_faces (
+                    asset_id INTEGER NOT NULL,
+                    x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+                    person_id INTEGER NOT NULL REFERENCES people(id)
+                );
+
+                INSERT INTO named_faces (asset_id, x, y, w, h, person_id)
+                SELECT f.asset_id, f.x, f.y, f.w, f.h, c.person_id
+                FROM faces f JOIN clusters c ON c.id = f.cluster_id
+                WHERE c.person_id IS NOT NULL;
+
+                DELETE FROM faces;
+                DELETE FROM clusters;
+                UPDATE assets SET status_face = 0;
+                """)
+        }
+
+        migrator.registerMigration("v-video-sounds") { db in
+            try db.execute(sql: """
+                ALTER TABLE assets ADD COLUMN status_sound INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE assets ADD COLUMN sounds TEXT;
+                """)
+        }
+
         return migrator
     }
 }
