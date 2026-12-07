@@ -32,6 +32,8 @@ public struct RemoteFile: Codable, Sendable, Identifiable, Hashable {
     /// R2 key of the source image when the backend auto-tagged a thumbnail.
     public var thumbnail: String?
     public var contentType: String
+    /// 1 when the stored bytes and name are encrypted.
+    public var enc: Int?
 
     public var isFolder: Bool { contentType == "folder" }
 }
@@ -71,6 +73,7 @@ public enum CloudError: Error, LocalizedError, Sendable, Equatable {
     case unencrypted
     case unencryptedCopy
     case reservedName(String)
+    case fileChanged(String)
     case invalidResponse(String)
 
     public var errorDescription: String? {
@@ -81,6 +84,7 @@ public enum CloudError: Error, LocalizedError, Sendable, Equatable {
         case .unencrypted: "This library was synced before encryption. Sync it again from its Mac."
         case .unencryptedCopy: "This library was uploaded without encryption. Use Sync to Cloud and confirm replacing the unencrypted copy."
         case .reservedName(let name): "“\(name)” is reserved for the app's own cloud data. Rename the folder to sync it."
+        case .fileChanged(let name): "“\(name)” changed while it was uploading. Sync again to upload the new version."
         case .invalidResponse(let what): "Unexpected server response: \(what)"
         }
     }

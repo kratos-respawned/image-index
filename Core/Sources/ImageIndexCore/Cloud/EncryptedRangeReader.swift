@@ -12,7 +12,7 @@ public actor EncryptedRangeReader {
     private var expectedKey: String?
     private var url: URL?
     private var objectKey = ""
-    private var chunkReader: BlobChunkReader?
+    private var setup: Task<BlobChunkReader, any Error>?
     private var recentChunks: [(index: Int, plain: Data)] = []
 
     public init(client: CloudClient, id: Int64, expectedKey: String?) {
@@ -53,15 +53,29 @@ public actor EncryptedRangeReader {
         return plain
     }
 
-    /// The 36 byte header is fetched once to derive the file key.
+    /// Runs once even when reads arrive together, and again only after a failure.
     private func reader() async throws -> BlobChunkReader {
-        if let chunkReader { return chunkReader }
+        let pending = setup ?? Task { try await makeReader() }
+        setup = pending
+        do {
+            return try await pending.value
+        } catch {
+            setup = nil
+            throw error
+        }
+    }
+
+    /// The 36 byte header gives the file key. The size comes from the
+    /// server's Content-Range, so the last chunk is opened straight away:
+    /// only the real last chunk carries the final flag, which proves the size.
+    private func makeReader() async throws -> BlobChunkReader {
         let header = try await fetch(0..<CloudCrypto.headerSize)
         let made = try BlobChunkReader(
             crypto: try client.crypto(), objectKey: objectKey,
             header: header.data, encryptedSize: header.totalSize
         )
-        chunkReader = made
+        let last = CloudCrypto.chunkCount(plaintextSize: made.plaintextSize) - 1
+        _ = try await chunk(last, reader: made)
         return made
     }
 

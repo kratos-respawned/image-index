@@ -219,7 +219,7 @@ struct LibraryView: View {
                             }
                         }
                     } message: {
-                        Text("This library was uploaded without encryption. Continuing deletes the unencrypted copy from the server and uploads it again encrypted. The originals stay on this Mac.")
+                        Text("This library was uploaded without encryption. Continuing deletes the unencrypted files this Mac uploaded, removes folders that leaves empty, and uploads the library again encrypted. Other files in those cloud folders are kept, still unencrypted. The originals stay on this Mac.")
                     }
 
                 case .cloud:

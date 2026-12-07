@@ -63,9 +63,10 @@ final class EncryptedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unch
                     offset = next
                 }
             }
+            guard !Task.isCancelled, !request.isCancelled else { return }
             request.finishLoading()
-        } catch is CancellationError {
         } catch {
+            guard !Task.isCancelled, !request.isCancelled else { return }
             request.finishLoading(with: error)
         }
     }

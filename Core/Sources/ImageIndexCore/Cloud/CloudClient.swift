@@ -92,23 +92,35 @@ public final class CloudClient: Sendable {
 
     // MARK: Files (/api/files)
 
+    /// Paths in the result are built here from `path` and each decrypted
+    /// name, never taken from the server, so a reply can't move a later
+    /// request into the plaintext `.imageindex` namespace.
     public func list(path: String) async throws -> FileListing {
         let crypto = try crypto()
         let remotePath = try crypto.encryptPath(path)
         let query = remotePath.isEmpty ? [:] : ["path": remotePath]
         var listing = try decode(FileListing.self, from: try await send("GET", "api/files", query: query))
-        listing.currentPath = crypto.decryptPath(listing.currentPath)
-        listing.parentPath = listing.parentPath.map(crypto.decryptPath)
-        listing.items = listing.items.map { item in
+        guard listing.currentPath == remotePath else {
+            throw CloudError.invalidResponse("the server listed a different folder than asked")
+        }
+        listing.currentPath = path
+        listing.parentPath = path.isEmpty ? nil : path.split(separator: "/").dropLast().joined(separator: "/")
+        listing.items = try listing.items.map { item in
             var item = item
-            if !item.path.hasPrefix(".") {
-                item.name = crypto.decryptName(item.name)
+            let name = CloudCrypto.isSystemPath(path.isEmpty ? item.name : path) ? item.name : crypto.decryptName(item.name)
+            guard !name.isEmpty, !name.contains("/"), item.path == Self.join(remotePath, item.name) else {
+                throw CloudError.invalidResponse("the server listed an item outside the folder asked for")
             }
-            item.path = crypto.decryptPath(item.path)
-            item.parentPath = item.parentPath.map(crypto.decryptPath)
+            item.name = name
+            item.path = Self.join(path, name)
+            item.parentPath = path
             return item
         }
         return listing
+    }
+
+    private static func join(_ parent: String, _ name: String) -> String {
+        parent.isEmpty ? name : "\(parent)/\(name)"
     }
 
     /// Small payloads (thumbnails, manifest): encrypted in memory, then
@@ -130,11 +142,11 @@ public final class CloudClient: Sendable {
     /// grid previews are served from.
     public func upload(fileAt fileURL: URL, name: String, parentPath: String, thumbnail: Data?) async throws -> RemoteFile {
         let crypto = try crypto()
-        let plainSize = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        let sealedSize = CloudCrypto.encryptedSize(plaintextSize: plainSize)
+        let stamp = try FileStamp(of: fileURL)
+        let sealedSize = CloudCrypto.encryptedSize(plaintextSize: stamp.size)
         if sealedSize > Self.multipartThreshold {
             return try await uploadInParts(
-                fileAt: fileURL, plaintextSize: plainSize, sealedSize: sealedSize, name: name,
+                fileAt: fileURL, stamp: stamp, sealedSize: sealedSize, name: name,
                 parentPath: parentPath, thumbnail: thumbnail, crypto: crypto
             )
         }
@@ -143,14 +155,45 @@ public final class CloudClient: Sendable {
             thumbnailBytes: thumbnail.map { CloudCrypto.encryptedSize(plaintextSize: $0.count) },
             crypto: crypto
         )
-        if let thumbnail, let thumbURL = ticket.thumbnailUrl {
-            try await putPresigned(thumbURL, data: crypto.encrypt(thumbnail, objectKey: "thumb/\(ticket.key)"))
+        return try await cancellingOnFailure(ticket.key) {
+            if let thumbnail, let thumbURL = ticket.thumbnailUrl {
+                try await putPresigned(thumbURL, data: crypto.encrypt(thumbnail, objectKey: "thumb/\(ticket.key)"))
+            }
+            let body = SealedUploadBody(
+                crypto: crypto, fileURL: fileURL, objectKey: ticket.key, sealedSize: sealedSize
+            )
+            try await putSealed(ticket.url, body: body)
+            try stamp.check(fileURL)
+            return try await commitFile(key: ticket.key, name: name, sizeBytes: sealedSize, parentPath: parentPath, crypto: crypto)
         }
-        let body = SealedUploadBody(
-            crypto: crypto, fileURL: fileURL, objectKey: ticket.key, sealedSize: sealedSize
-        )
-        try await putSealed(ticket.url, body: body)
-        return try await commitFile(key: ticket.key, name: name, sizeBytes: sealedSize, parentPath: parentPath, crypto: crypto)
+    }
+
+    /// Size and modification time when an upload starts; a file that
+    /// differs before the upload is committed fails it.
+    private struct FileStamp: Equatable {
+        let size: Int
+        let modified: Date
+
+        init(of url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+            modified = attributes[.modificationDate] as? Date ?? .distantPast
+        }
+
+        func check(_ url: URL) throws {
+            guard (try? FileStamp(of: url)) == self else { throw CloudError.fileChanged(url.lastPathComponent) }
+        }
+    }
+
+    /// Frees the reserved quota and any bytes already sent when an upload
+    /// fails; detached so a cancelled sync still does it.
+    private func cancellingOnFailure(_ key: String, _ upload: () async throws -> RemoteFile) async throws -> RemoteFile {
+        do {
+            return try await upload()
+        } catch {
+            await Task.detached { [self] in try? await cancelUpload(key: key) }.value
+            throw error
+        }
     }
 
     private func requestUpload(
@@ -186,7 +229,7 @@ public final class CloudClient: Sendable {
     /// each is sent. The salt is fixed for the upload so a retried part has
     /// the same bytes; nothing resumes across runs, a failed upload frees its parts.
     private func uploadInParts(
-        fileAt fileURL: URL, plaintextSize: Int, sealedSize: Int, name: String, parentPath: String,
+        fileAt fileURL: URL, stamp: FileStamp, sealedSize: Int, name: String, parentPath: String,
         thumbnail: Data?, crypto: CloudCrypto
     ) async throws -> RemoteFile {
         let ticket = try await startMultipart(
@@ -194,27 +237,31 @@ public final class CloudClient: Sendable {
             thumbnailBytes: thumbnail.map { CloudCrypto.encryptedSize(plaintextSize: $0.count) },
             crypto: crypto
         )
-        do {
+        return try await cancellingOnFailure(ticket.key) {
             if let thumbnail, let thumbURL = ticket.thumbnailUrl {
                 try await putPresigned(thumbURL, data: crypto.encrypt(thumbnail, objectKey: "thumb/\(ticket.key)"))
             }
             let salt = CloudCrypto.randomSalt()
             let parts = try await sendParts(of: sealedSize, ticket: ticket) { range in
-                try crypto.sealedSlice(range, ofFileAt: fileURL, plaintextSize: plaintextSize, objectKey: ticket.key, salt: salt)
+                try crypto.sealedSlice(range, ofFileAt: fileURL, plaintextSize: stamp.size, objectKey: ticket.key, salt: salt)
             }
+            try stamp.check(fileURL)
             try await completeMultipart(key: ticket.key, parts: parts)
             return try await commitFile(key: ticket.key, name: name, sizeBytes: sealedSize, parentPath: parentPath, crypto: crypto)
-        } catch {
-            // detached so a cancelled sync still frees the parts it left behind
-            await Task.detached { [self] in try? await cancelUpload(key: ticket.key) }.value
-            throw error
         }
+    }
+
+    /// The backend's rule from `getPartLayout`, worked out here so a server
+    /// can't ask for one part the size of the whole file.
+    static func partLayout(size: Int) -> (partSize: Int, partCount: Int) {
+        let partSize = max(16 * 1024 * 1024, (size + 9_999) / 10_000)
+        return (partSize, (size + partSize - 1) / partSize)
     }
 
     private func sendParts(
         of sealedSize: Int, ticket: MultipartTicket, part: @escaping @Sendable (Range<Int>) throws -> Data
     ) async throws -> [UploadedPart] {
-        guard ticket.partSize > 0, ticket.partCount == (sealedSize + ticket.partSize - 1) / ticket.partSize else {
+        guard Self.partLayout(size: sealedSize) == (ticket.partSize, ticket.partCount) else {
             throw CloudError.invalidResponse("part layout does not match the upload size")
         }
         var parts: [UploadedPart] = []
@@ -322,25 +369,31 @@ public final class CloudClient: Sendable {
         )
         var file = try decode(RemoteFile.self, from: data)
         file.name = name
-        file.path = parentPath.isEmpty ? name : "\(parentPath)/\(name)"
+        file.path = Self.join(parentPath, name)
         file.parentPath = parentPath
         return file
     }
 
-    /// Idempotent: an existing folder at the same path counts as success
-    /// (returns nil). On creation, returns the created row's `path`.
+    /// Idempotent: an existing folder at the same path counts as success.
+    /// Returns the folder's path, built here from parent and name; the
+    /// server's reply must name exactly that folder.
     @discardableResult
-    public func createFolder(name: String, parentPath: String) async throws -> String? {
+    public func createFolder(name: String, parentPath: String) async throws -> String {
         struct Body: Encodable { let name, parentPath: String }
-        struct Created: Decodable { let path: String? }
+        struct Created: Decodable { let path: String }
+        guard !name.isEmpty, !name.contains("/") else {
+            throw CloudError.invalidResponse("folder name “\(name)” is not a single path segment")
+        }
         let crypto = try crypto()
+        let path = Self.join(parentPath, name)
         let body = Body(name: try remoteName(name, in: parentPath, crypto: crypto), parentPath: try crypto.encryptPath(parentPath))
         do {
             let data = try await send("POST", "api/files/folder", body: body)
-            return (try? JSONDecoder().decode(Created.self, from: data))?.path.map(crypto.decryptPath)
-        } catch let error as CloudError where error.isAlreadyExists {
-            return nil
-        }
+            guard try decode(Created.self, from: data).path == crypto.encryptPath(path) else {
+                throw CloudError.invalidResponse("the server created a different folder than asked")
+            }
+        } catch let error as CloudError where error.isAlreadyExists {}
+        return path
     }
 
     /// Deletes a file, or a folder with everything below it.
@@ -348,14 +401,27 @@ public final class CloudClient: Sendable {
         _ = try await send("DELETE", "api/files/\(id)")
     }
 
-    /// The id of a folder from before encryption, found by its stored
-    /// plaintext path, which must not be encrypted on the way out. Only for
-    /// deleting an unencrypted copy the user agreed to replace.
-    public func unencryptedFolderID(path: String) async throws -> Int64? {
-        let parent = path.split(separator: "/").dropLast().joined(separator: "/")
-        let query = parent.isEmpty ? [:] : ["path": parent]
+    /// A folder from before encryption, listed by its stored plaintext path,
+    /// which must not be encrypted on the way out. Only for removing an
+    /// unencrypted copy the user agreed to replace. Items whose path is not
+    /// exactly `path` plus their name are left out.
+    public func unencryptedListing(path: String) async throws -> [RemoteFile] {
+        let query = path.isEmpty ? [:] : ["path": path]
         let listing = try decode(FileListing.self, from: try await send("GET", "api/files", query: query))
-        return listing.items.first { $0.isFolder && $0.path == path }?.id
+        guard listing.currentPath == path else {
+            throw CloudError.invalidResponse("the server listed a different folder than asked")
+        }
+        return listing.items.filter { !$0.name.contains("/") && $0.path == Self.join(path, $0.name) }
+    }
+
+    /// nil when the file no longer exists.
+    public func isEncrypted(id: Int64) async throws -> Bool? {
+        struct Reply: Decodable { let enc: Int? }
+        do {
+            return try decode(Reply.self, from: try await send("GET", "api/files/\(id)")).enc == 1
+        } catch let error as CloudError where error.isNotFound {
+            return nil
+        }
     }
 
     /// Small objects (manifest, thumbnails), decrypted in memory.

@@ -42,7 +42,7 @@ final class CloudAccountModel {
     private(set) var libraries: [RemoteLibrary] = []
     private(set) var librariesLoading = false
     private(set) var keyState: KeyState = .checking
-    /// Shown once per account, until the person confirms they saved it.
+    /// Shown once per key, until the person confirms they saved it.
     var newRecoveryKey: String?
     var revealedRecoveryKey: String?
     private var crypto: CloudCrypto?
@@ -171,7 +171,7 @@ final class CloudAccountModel {
             }
             serverKeyCheck = check
             if let stored, CloudCrypto(masterKey: stored).verifies(check) {
-                unlock(with: CloudCrypto(masterKey: stored), for: user)
+                unlock(with: CloudCrypto(masterKey: stored), check: check, for: user)
             } else {
                 keyState = .needsRecoveryKey
             }
@@ -189,14 +189,20 @@ final class CloudAccountModel {
         }
     }
 
-    func enterRecoveryKey(_ text: String) async {
+    /// With no check on the server there is nothing to verify a typed key
+    /// against, and it becomes the account key, so it must be typed twice.
+    func enterRecoveryKey(_ text: String, repeated: String? = nil) async {
         guard let user = state.user else { return }
         errorMessage = nil
         do {
-            let crypto = CloudCrypto(masterKey: try CloudCrypto.masterKey(fromRecoveryKey: text))
+            let masterKey = try CloudCrypto.masterKey(fromRecoveryKey: text)
+            let crypto = CloudCrypto(masterKey: masterKey)
             guard let serverKeyCheck else {
-                markRecoveryKeyShown(for: user)
-                try await publish(crypto, for: user)
+                guard let repeated, try CloudCrypto.masterKey(fromRecoveryKey: repeated) == masterKey else {
+                    errorMessage = "The two recovery keys don't match."
+                    return
+                }
+                try await publish(crypto, for: user, keyWasTyped: true)
                 await loadLibraries()
                 return
             }
@@ -204,8 +210,8 @@ final class CloudAccountModel {
                 errorMessage = "That recovery key does not belong to this account."
                 return
             }
-            markRecoveryKeyShown(for: user)
-            unlock(with: crypto, for: user)
+            markRecoveryKeyShown(check: serverKeyCheck, for: user)
+            unlock(with: crypto, check: serverKeyCheck, for: user)
             do {
                 try CloudKeychain.save(crypto.masterKey, userID: user.id)
             } catch {
@@ -219,36 +225,42 @@ final class CloudAccountModel {
 
     /// The key goes into the Keychain before its check goes to the server,
     /// so a lost response can never leave the account with a key nobody has.
-    private func publish(_ crypto: CloudCrypto, for user: CloudUser) async throws {
+    private func publish(_ crypto: CloudCrypto, for user: CloudUser, keyWasTyped: Bool = false) async throws {
         guard let client else { return }
         try CloudKeychain.save(crypto.masterKey, userID: user.id)
+        var check = try crypto.makeKeyCheck()
         do {
-            try await client.setKeyCheck(crypto.makeKeyCheck())
+            try await client.setKeyCheck(check)
         } catch CloudError.http(let status, _) where status == 409 {
-            let check = try await client.keyCheck()
-            guard let check, crypto.verifies(check) else {
-                serverKeyCheck = check
+            let existing = try await client.keyCheck()
+            guard let existing, crypto.verifies(existing) else {
+                serverKeyCheck = existing
                 keyState = .needsRecoveryKey
                 errorMessage = "Another device set up encryption for this account first. Enter that device's recovery key."
                 return
             }
+            check = existing
         }
-        unlock(with: crypto, for: user)
+        if keyWasTyped {
+            markRecoveryKeyShown(check: check, for: user)
+        }
+        unlock(with: crypto, check: check, for: user)
     }
 
     func confirmRecoveryKeySaved() {
-        if let user = state.user {
-            markRecoveryKeyShown(for: user)
+        if let user = state.user, let serverKeyCheck {
+            markRecoveryKeyShown(check: serverKeyCheck, for: user)
         }
         newRecoveryKey = nil
     }
 
-    private func markRecoveryKeyShown(for user: CloudUser) {
-        UserDefaults.standard.set(true, forKey: Self.recoveryKeyShownKey(for: user))
+    private func markRecoveryKeyShown(check: String, for user: CloudUser) {
+        UserDefaults.standard.set(true, forKey: Self.recoveryKeyShownKey(check: check, for: user))
     }
 
-    private static func recoveryKeyShownKey(for user: CloudUser) -> String {
-        "cloudRecoveryKeyShown.\(user.id)"
+    /// Per key, so a key created after a reset is always shown.
+    private static func recoveryKeyShownKey(check: String, for user: CloudUser) -> String {
+        "cloudRecoveryKeyShown.\(user.id).\(check)"
     }
 
     func revealRecoveryKey() async {
@@ -267,11 +279,12 @@ final class CloudAccountModel {
 
     /// Shows the one-time recovery key sheet until the person confirms it,
     /// even if the app quit before they saw it.
-    private func unlock(with crypto: CloudCrypto, for user: CloudUser) {
+    private func unlock(with crypto: CloudCrypto, check: String, for user: CloudUser) {
         client?.unlock(with: crypto)
         self.crypto = crypto
+        serverKeyCheck = check
         keyState = .ready
-        if !UserDefaults.standard.bool(forKey: Self.recoveryKeyShownKey(for: user)) {
+        if !UserDefaults.standard.bool(forKey: Self.recoveryKeyShownKey(check: check, for: user)) {
             newRecoveryKey = crypto.recoveryKey
         }
     }

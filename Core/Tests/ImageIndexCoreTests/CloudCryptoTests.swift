@@ -150,9 +150,9 @@ func makeScratchDir() throws -> URL {
             try plain.write(to: plainURL)
             let body = SealedUploadBody(
                 crypto: crypto, fileURL: plainURL, objectKey: file.objectKey,
-                sealedSize: file.encryptedSize, salt: salt
+                sealedSize: file.encryptedSize
             )
-            let streamed = drain(body.makeStream())
+            let streamed = drain(body.makeStream(salt: salt))
             await body.finish()
             #expect(body.failure == nil)
             #expect(streamed == sealed)

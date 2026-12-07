@@ -35,6 +35,7 @@ struct CloudWelcomePane: View {
 struct CloudKeyPane: View {
     @Environment(AppModel.self) private var model
     @State private var recoveryKey = ""
+    @State private var repeatedKey = ""
     @State private var hasRecoveryKey = false
 
     var body: some View {
@@ -63,9 +64,20 @@ struct CloudKeyPane: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 320)
                     .onSubmit(unlock)
+                if needsRepeat {
+                    Text("This account has no key yet, so the one you enter becomes its key. Type it again to make sure it is right.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                    SecureField("Recovery key again", text: $repeatedKey)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 320)
+                        .onSubmit(unlock)
+                }
                 Button("Unlock", action: unlock)
                     .buttonStyle(.borderedProminent)
-                    .disabled(recoveryKey.isEmpty)
+                    .disabled(recoveryKey.isEmpty || (needsRepeat && repeatedKey.isEmpty))
             case .failed(let message):
                 Text(message)
                     .foregroundStyle(.red)
@@ -86,10 +98,13 @@ struct CloudKeyPane: View {
         }
     }
 
+    private var needsRepeat: Bool { model.cloud.keyState == .needsSetup }
+
     private func unlock() {
         let text = recoveryKey
+        let repeated = needsRepeat ? repeatedKey : nil
         let cloud = model.cloud
-        Task { await cloud.enterRecoveryKey(text) }
+        Task { await cloud.enterRecoveryKey(text, repeated: repeated) }
     }
 }
 

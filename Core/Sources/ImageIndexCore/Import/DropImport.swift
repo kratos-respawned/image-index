@@ -374,19 +374,11 @@ public actor CloudDropUploadEngine {
         return try await resolveFolder(name: library.displayName, cacheKey: "", parentActual: "")
     }
 
-    /// Create-or-adopt: the created row's path is the truth; on "already
-    /// exists" the parent listing — matched by display name — is.
+    /// Create-or-adopt a folder and return its path.
     private func resolveFolder(name: String, cacheKey: String, parentActual: String) async throws -> String {
         if let cached = resolvedFolders[cacheKey] { return cached }
         guard !parentActual.isEmpty || name != SyncManifest.remoteRootFolder else { throw CloudError.reservedName(name) }
-        var actual = try await client.createFolder(name: name, parentPath: parentActual)
-        if actual == nil {
-            let listing = try await client.list(path: parentActual)
-            actual = listing.items.first(where: { $0.isFolder && $0.name == name })?.path
-        }
-        guard let actual else {
-            throw CloudError.invalidResponse("could not create or find folder “\(name)”")
-        }
+        let actual = try await client.createFolder(name: name, parentPath: parentActual)
         resolvedFolders[cacheKey] = actual
         return actual
     }

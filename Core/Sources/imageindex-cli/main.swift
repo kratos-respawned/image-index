@@ -15,8 +15,9 @@ func usage() -> Never {
            imageindex-cli cloud signup <name> <email> <password>
            imageindex-cli cloud sync <folder> <email> <password> [--replace-unencrypted]
                                                                      push index+thumbs to the drive;
-                                                                     --replace-unencrypted agrees to delete a copy
-                                                                     uploaded before encryption and upload it again
+                                                                     --replace-unencrypted agrees to delete the files
+                                                                     this Mac uploaded before encryption and upload
+                                                                     them again
            imageindex-cli cloud libs <email> <password>              list remote libraries
            imageindex-cli cloud pull <libraryID> <dest> <email> <password>  materialize into <dest>
     """)
@@ -152,7 +153,8 @@ case "cloud":
         if CloudSyncState.hasUnencryptedCopy(indexDirectory: db.indexDirectory), !replacingUnencryptedCopy {
             print("""
             error: this library was uploaded without encryption. Rerun with --replace-unencrypted to delete
-            the unencrypted copy from the server and upload it again encrypted (the originals stay here).
+            the unencrypted files this Mac uploaded, and folders that leaves empty, then upload the library
+            again encrypted. Other files in those cloud folders are kept, and the originals stay here.
             """)
             exit(65)
         }

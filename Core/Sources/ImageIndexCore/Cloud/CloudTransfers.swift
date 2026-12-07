@@ -4,25 +4,25 @@ import Foundation
 /// it: a writer thread reads the file 1 MiB at a time, seals each chunk and
 /// writes it into a bound stream pair, so memory stays constant and no
 /// temporary copy exists. When URLSession asks for the body again (redirect,
-/// retry) the new stream starts over from the first chunk with the same
-/// salt, so the length stays the one the presigned URL signed.
+/// retry) the new stream starts over with a fresh salt: the file may have
+/// changed in between, and one key must never seal two different chunks
+/// under the same nonce. The length does not depend on the salt.
 final class SealedUploadBody: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let sealedSize: Int
     private let crypto: CloudCrypto
     private let fileURL: URL
     private let objectKey: String
-    private let salt: Data
     private let writers = DispatchGroup()
     // Touched from URLSession's queue and the writer threads, always under `lock`.
     private let lock = NSLock()
     private var readEnds: [InputStream] = []
     private var writeFailure: (any Error)?
+    private var task: URLSessionTask?
 
     private struct StreamClosed: Error {}
 
-    init(crypto: CloudCrypto, fileURL: URL, objectKey: String, sealedSize: Int, salt: Data = CloudCrypto.randomSalt()) {
+    init(crypto: CloudCrypto, fileURL: URL, objectKey: String, sealedSize: Int) {
         self.crypto = crypto
-        self.salt = salt
         self.fileURL = fileURL
         self.objectKey = objectKey
         self.sealedSize = sealedSize
@@ -34,7 +34,7 @@ final class SealedUploadBody: NSObject, URLSessionTaskDelegate, @unchecked Senda
         lock.withLock { writeFailure }
     }
 
-    func makeStream() -> InputStream {
+    func makeStream(salt: Data = CloudCrypto.randomSalt()) -> InputStream {
         var input: InputStream?
         var output: OutputStream?
         Stream.getBoundStreams(withBufferSize: 256 * 1024, inputStream: &input, outputStream: &output)
@@ -44,9 +44,19 @@ final class SealedUploadBody: NSObject, URLSessionTaskDelegate, @unchecked Senda
         writers.enter()
         Thread { [self] in
             defer { writers.leave() }
-            write(to: writeEnd)
+            write(to: writeEnd, salt: salt)
         }.start()
         return readEnd
+    }
+
+    /// A short or changed file cancels the request at once instead of
+    /// leaving the server waiting for bytes until the request times out.
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let failed = lock.withLock {
+            self.task = task
+            return writeFailure != nil
+        }
+        if failed { task.cancel() }
     }
 
     func urlSession(
@@ -76,20 +86,24 @@ final class SealedUploadBody: NSObject, URLSessionTaskDelegate, @unchecked Senda
         }
     }
 
-    private func write(to output: OutputStream) {
+    private func write(to output: OutputStream, salt: Data) {
         output.open()
         defer { output.close() }
         var written = 0
         do {
             try crypto.writeSealed(fileAt: fileURL, objectKey: objectKey, salt: salt) { piece in
                 written += piece.count
-                guard written <= sealedSize else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: fileURL.path]) }
+                guard written <= sealedSize else { throw CloudError.fileChanged(fileURL.lastPathComponent) }
                 try Self.writeAll(piece, to: output)
             }
-            guard written == sealedSize else { throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: fileURL.path]) }
+            guard written == sealedSize else { throw CloudError.fileChanged(fileURL.lastPathComponent) }
         } catch is StreamClosed {
         } catch {
-            lock.withLock { writeFailure = writeFailure ?? error }
+            let task = lock.withLock {
+                writeFailure = writeFailure ?? error
+                return self.task
+            }
+            task?.cancel()
         }
     }
 

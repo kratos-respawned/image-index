@@ -182,16 +182,52 @@ public actor CloudSyncEngine {
         try await publishManifest(libFolder: libFolder, dbHash: dbHash, assetCount: present.count)
     }
 
-    /// Deletes the originals folder and the `.imageindex/<id>` folder an
-    /// unencrypted sync left behind, found by the plaintext paths the old
-    /// ledger recorded. Any failure stops the sync before anything uploads.
+    /// Deletes only what the old ledger recorded uploading (originals,
+    /// thumbnails, manifest, index) and is still unencrypted, then the
+    /// folders that leaves empty. Anything else in those folders stays. Any
+    /// failure stops the sync before anything uploads.
     private func deleteUnencryptedCopy(of ledger: CloudSyncState) async throws {
-        let folders = [ledger.remoteFilesFolder, "\(SyncManifest.remoteRootFolder)/\(ledger.libraryID)"]
-        for case let path? in folders where !path.isEmpty {
-            guard let id = try await client.unencryptedFolderID(path: path) else { continue }
-            do { try await client.deleteObject(id: id) }
-            catch let error as CloudError where error.isNotFound {}
+        var recorded = Set(ledger.thumbs.values.map(\.remoteID) + (ledger.originals ?? [:]).values.map(\.remoteID))
+        recorded.formUnion([ledger.manifestRemoteID, ledger.indexDBRemoteID].compactMap { $0 })
+        let roots = [ledger.remoteFilesFolder, "\(SyncManifest.remoteRootFolder)/\(ledger.libraryID)"]
+        for case let root? in roots where !root.isEmpty {
+            let parent = root.split(separator: "/").dropLast().joined(separator: "/")
+            let name = String(root.split(separator: "/").last ?? "")
+            guard let folder = try await client.unencryptedListing(path: parent).first(where: { $0.isFolder && $0.name == name })
+            else { continue }
+            if try await deleteRecorded(&recorded, in: root) {
+                try await deleteIgnoringMissing(folder.id)
+            }
         }
+        // Recorded files the user moved elsewhere since.
+        for id in recorded where try await client.isEncrypted(id: id) == false {
+            try await deleteIgnoringMissing(id)
+        }
+    }
+
+    /// Deepest first; returns whether a listing shows `path` empty afterwards.
+    private func deleteRecorded(_ recorded: inout Set<Int64>, in path: String) async throws -> Bool {
+        var kept = 0
+        for item in try await client.unencryptedListing(path: path) {
+            if item.isFolder {
+                if try await deleteRecorded(&recorded, in: "\(path)/\(item.name)") {
+                    try await deleteIgnoringMissing(item.id)
+                } else {
+                    kept += 1
+                }
+            } else if recorded.remove(item.id) != nil, item.enc != 1 {
+                try await deleteIgnoringMissing(item.id)
+            } else {
+                kept += 1
+            }
+        }
+        guard kept == 0 else { return false }
+        return try await client.unencryptedListing(path: path).isEmpty
+    }
+
+    private func deleteIgnoringMissing(_ id: Int64) async throws {
+        do { try await client.deleteObject(id: id) }
+        catch let error as CloudError where error.isNotFound {}
     }
 
     // MARK: Thumbnails (system namespace, HEIC, app-consumed)
@@ -540,23 +576,11 @@ public actor CloudSyncEngine {
         }
     }
 
-    /// Create-or-adopt a user-visible folder and return its **actual**
-    /// server path. Current backend normalizes folder names in `path`
-    /// (lowercase, spaces/hyphens → `_`) while keeping the display `name`
-    /// intact, so on "already exists" the parent listing — matched by
-    /// display name — is the source of truth. Works unchanged if the
-    /// backend later stops normalizing (plan W2).
+    /// Create-or-adopt a user-visible folder and return its path.
     private func resolveFolder(name: String, requestedPath: String, parentActual: String) async throws -> String {
         if let cached = resolvedFolders[requestedPath] { return cached }
         guard !parentActual.isEmpty || name != SyncManifest.remoteRootFolder else { throw CloudError.reservedName(name) }
-        var actual = try await client.createFolder(name: name, parentPath: parentActual)
-        if actual == nil {
-            let listing = try await client.list(path: parentActual)
-            actual = listing.items.first(where: { $0.isFolder && $0.name == name })?.path
-        }
-        guard let actual else {
-            throw CloudError.invalidResponse("could not create or find folder “\(requestedPath)”")
-        }
+        let actual = try await client.createFolder(name: name, parentPath: parentActual)
         resolvedFolders[requestedPath] = actual
         return actual
     }
